@@ -136,6 +136,19 @@ Subscription formats (stage 6):
                             all formats render from the same neutral
                             model, contain only the edge endpoint, and
                             carry only the current engine's protocols.
+
+Display names (stage 6.6; the owner's decision of 28 Dec 2026):
+
+    Every user carries a short public code (users.user_code): five
+    characters from an alphabet with no look-alikes (no 0/O, no 1/I/L),
+    minted once at creation, backfilled by migration for users who
+    predate it, unique across users, and exposed in every user dict
+    the API returns. It is NOT a credential — it identifies a user
+    the way a jersey number does. Rendered configs are named from it
+    (brand + protocol + code, via the model's display_name()), and
+    every /sub/ response carries a profile-title header so client
+    apps name the subscription itself "J4M" instead of showing the
+    raw subscription token. A user's real name appears in no config.
 """
 
 import base64
@@ -167,6 +180,21 @@ from renderers.singbox_links import render_bundle
 
 SUBSCRIPTION_LABEL = "J4M"
 
+# The profile-title header served on every /sub/ response (stage
+# 6.6): client apps read it to name the subscription profile, in the
+# de-facto standard form "base64:<base64 of the title>".
+PROFILE_TITLE_HEADER = "base64:" + base64.b64encode(
+    SUBSCRIPTION_LABEL.encode()
+).decode()
+
+# Short user codes (stage 6.6). The alphabet drops every look-alike
+# pair — no 0/O, no 1/I/L — so a code read aloud or photographed off
+# a screen is never ambiguous. Five characters over 31 symbols is
+# ~28 million codes: plenty for a tree that grows person to person,
+# and collisions are still checked, never assumed away.
+USER_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+USER_CODE_LENGTH = 5
+
 # The two zones (stage 6.5). Green = the invite tree; yellow = the
 # public walk-in segment under the public root.
 SEGMENT_GREEN = "green"
@@ -181,6 +209,7 @@ CREATE TABLE IF NOT EXISTS users (
     parent_id INTEGER REFERENCES users(id),
     display_name TEXT NOT NULL,
     telegram_id INTEGER,
+    user_code TEXT,
     segment TEXT NOT NULL DEFAULT 'green',
     is_public_root INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
@@ -248,6 +277,15 @@ def now():
 
 def new_token():
     return secrets.token_hex(16)
+
+
+def new_user_code():
+    """One random user code. Uniqueness is the caller's job (the core
+    checks against the users table); this is only the dice roll."""
+    return "".join(
+        secrets.choice(USER_CODE_ALPHABET)
+        for _ in range(USER_CODE_LENGTH)
+    )
 
 
 class Core:
@@ -346,6 +384,13 @@ class Core:
         Stage 6.5 added users.segment (the zone label: everyone who
         already exists is green — they all came through the tree) and
         users.is_public_root (flags the one public root).
+
+        Stage 6.6 added users.user_code (the short public code that
+        names a user's configs). Existing users are backfilled here,
+        each with a fresh unique code, so the day this migration runs
+        every config in the wild gains its owner's code. Like
+        telegram_id, uniqueness rides on a unique index (SQLite
+        cannot add a UNIQUE column to an existing table).
         """
         cols = [
             r["name"]
@@ -377,6 +422,38 @@ class Core:
         self.db.execute(
             "UPDATE users SET segment = 'yellow'"
             " WHERE is_public_root = 1 AND segment != 'yellow'"
+        )
+        if "user_code" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN user_code TEXT"
+            )
+        # Backfill: any user without a code gets one now — minted
+        # users always have one, so in practice this only touches
+        # rows that predate stage 6.6. Codes stay stable afterwards:
+        # a code is generated exactly once per user, ever.
+        used = {
+            r["user_code"]
+            for r in self.db.execute(
+                "SELECT user_code FROM users"
+                " WHERE user_code IS NOT NULL AND user_code != ''"
+            )
+        }
+        missing = self.db.execute(
+            "SELECT id FROM users"
+            " WHERE user_code IS NULL OR user_code = '' ORDER BY id"
+        ).fetchall()
+        for r in missing:
+            code = new_user_code()
+            while code in used:
+                code = new_user_code()
+            used.add(code)
+            self.db.execute(
+                "UPDATE users SET user_code = ? WHERE id = ?",
+                (code, r["id"]),
+            )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_user_code"
+            " ON users(user_code)"
         )
         # Stage 6 added nodes.engine (the per-node engine toggle).
         node_cols = [
@@ -411,6 +488,17 @@ class Core:
         )
         return {"subscription": sub, "invite": inv}
 
+    def _unique_user_code(self):
+        """A user code no existing user holds. Caller holds the lock,
+        so the check and the insert that follows cannot race."""
+        while True:
+            code = new_user_code()
+            row = self.db.execute(
+                "SELECT 1 FROM users WHERE user_code = ?", (code,)
+            ).fetchone()
+            if row is None:
+                return code
+
     def _create_user(
         self,
         parent_id,
@@ -421,12 +509,13 @@ class Core:
     ):
         cur = self.db.execute(
             "INSERT INTO users (parent_id, display_name, telegram_id,"
-            " segment, is_public_root, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, 'active', ?)",
+            " user_code, segment, is_public_root, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
             (
                 parent_id,
                 display_name,
                 telegram_id,
+                self._unique_user_code(),
                 segment,
                 is_public_root,
                 now(),
@@ -750,6 +839,7 @@ class Core:
             creds = self._credentials(row["user_id"])
             access = UserAccess(
                 label=SUBSCRIPTION_LABEL,
+                user_code=user.get("user_code") or "",
                 vless_uuid=creds["vless_uuid"],
                 hysteria2_password=creds["hysteria2_password"],
                 tuic_uuid=creds["tuic_uuid"],
@@ -989,11 +1079,19 @@ def make_handler(core, api_tokens):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_text(self, code, text, content_type="text/plain; charset=utf-8"):
+        def _send_text(
+            self,
+            code,
+            text,
+            content_type="text/plain; charset=utf-8",
+            extra_headers=None,
+        ):
             body = text.encode()
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1029,8 +1127,17 @@ def make_handler(core, api_tokens):
                     return self._send(400, {"error": "unknown format"})
                 code, payload = core.get_subscription(parts[1], fmt)
                 if code == 200:
+                    # profile-title (stage 6.6): how client apps name
+                    # the subscription profile itself — without it
+                    # they show the raw token, which reads like a
+                    # hash and means nothing to the user.
                     return self._send_text(
-                        200, payload, self.SUB_FORMATS[fmt]
+                        200,
+                        payload,
+                        self.SUB_FORMATS[fmt],
+                        extra_headers={
+                            "profile-title": PROFILE_TITLE_HEADER
+                        },
                     )
                 return self._send(404, {"error": "not found"})
             if not self._authed():

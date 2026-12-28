@@ -11,6 +11,10 @@ Every link points at the segment's EDGE endpoint — the only address a
 config ever contains (design: the node stays invisible; the edge is
 cheap, blank and replaceable).
 
+Every link's #fragment is the config's display name (stage 6.6):
+brand + protocol + the user's short code, from the model's
+display_name() — so apps show "J4M · VLESS · K7X2", never a raw token.
+
 The function is named after the engine whose server side will terminate
 these protocols first (sing-box, decision 4.8), but the links themselves
 are the cross-client standard format, not sing-box JSON.
@@ -49,7 +53,7 @@ def vless_link(access: UserAccess) -> str:
     )
     return (
         f"vless://{access.vless_uuid}@{_hostport(e.host, e.vless_port)}"
-        f"?{query}#{quote(access.label, safe='')}"
+        f"?{query}#{quote(access.display_name(PROTOCOL_VLESS), safe='')}"
     )
 
 
@@ -62,7 +66,7 @@ def hysteria2_link(access: UserAccess) -> str:
     return (
         f"hysteria2://{quote(access.hysteria2_password, safe='')}"
         f"@{_hostport(e.host, e.hysteria2_port)}"
-        f"?{query}#{quote(access.label, safe='')}"
+        f"?{query}#{quote(access.display_name(PROTOCOL_HYSTERIA2), safe='')}"
     )
 
 
@@ -80,7 +84,7 @@ def tuic_link(access: UserAccess) -> str:
     return (
         f"tuic://{access.tuic_uuid}:{quote(access.tuic_password, safe='')}"
         f"@{_hostport(e.host, e.tuic_port)}"
-        f"?{query}#{quote(access.label, safe='')}"
+        f"?{query}#{quote(access.display_name(PROTOCOL_TUIC), safe='')}"
     )
 
 

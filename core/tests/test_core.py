@@ -9,6 +9,7 @@ Standard library only:  python3 -m unittest core.tests.test_core -v
 import base64
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -19,6 +20,10 @@ import unittest
 import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, unquote, urlparse
+
+# Stage 6.6 user codes: five characters, no look-alikes (the alphabet
+# in core/j4m_core.py drops 0/O and 1/I/L on purpose).
+USER_CODE_RE = re.compile(r"^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{5}$")
 
 REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -156,6 +161,17 @@ class CoreTest(unittest.TestCase):
                 return resp.status, resp.read().decode()
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
+
+    def fetch_sub_full(self, token, fmt=None):
+        """GET /sub/{token} keeping the response headers — the
+        profile-title assertions (stage 6.6) need them."""
+        path = f"/sub/{token}" + (f"?format={fmt}" if fmt else "")
+        req = urllib.request.Request(self.base + path)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.headers, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read().decode()
 
     def credentials_of(self, user_id):
         db = sqlite3.connect(self.db_path)
@@ -894,6 +910,87 @@ class CoreTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 401)
 
+    # -- stage 6.6: user codes and display names -------------------------
+
+    def test_stage66_codes_minted_unique_exposed_and_stable(self):
+        a = self.make_root("Root 66A")
+        b = self.make_root("Root 66B")
+        code_a = a["user"]["user_code"]
+        code_b = b["user"]["user_code"]
+        self.assertIsNotNone(USER_CODE_RE.match(code_a), code_a)
+        self.assertIsNotNone(USER_CODE_RE.match(code_b), code_b)
+        self.assertNotEqual(code_a, code_b)
+        # Exposed in user state, and the same every time it is read.
+        code, got = self.call("GET", f"/users/{a['user']['id']}")
+        self.assertEqual(code, 200)
+        self.assertEqual(got["user"]["user_code"], code_a)
+        # A child gets a code of its own — not its parent's.
+        code, child = self.call(
+            "POST",
+            "/register",
+            {
+                "invite_token": a["links"]["invite"],
+                "display_name": "Child 66A",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        self.assertIsNotNone(
+            USER_CODE_RE.match(child["user"]["user_code"])
+        )
+        self.assertNotEqual(child["user"]["user_code"], code_a)
+
+    def test_stage66_names_on_links_and_in_both_formats(self):
+        root = self.make_root("Root 66N")
+        user_code = root["user"]["user_code"]
+        token = root["links"]["subscription"]
+        expected = {
+            f"J4M · VLESS · {user_code}",
+            f"J4M · HYSTERIA2 · {user_code}",
+            f"J4M · TUIC · {user_code}",
+        }
+        code, text = self.fetch_sub(token)
+        self.assertEqual(code, 200)
+        links = self.decode_bundle(text)
+        names = {unquote(urlparse(link).fragment) for link in links}
+        self.assertEqual(names, expected)
+        # The user's real (display) name is in none of them.
+        for name in names:
+            self.assertNotIn("Root 66N", name)
+        # sing-box JSON: the outbound tags are the same names.
+        code, text = self.fetch_sub_fmt(token, "singbox")
+        self.assertEqual(code, 200)
+        client = json.loads(text)
+        tags = {
+            o["tag"]
+            for o in client["outbounds"]
+            if o["type"] in ("vless", "hysteria2", "tuic")
+        }
+        self.assertEqual(tags, expected)
+        # Clash YAML: the proxy names are the same names (the YAML
+        # renderer double-quotes them, JSON-style).
+        code, text = self.fetch_sub_fmt(token, "clash")
+        self.assertEqual(code, 200)
+        for name in expected:
+            self.assertIn(json.dumps(name), text)
+
+    def test_stage66_profile_title_header_on_every_format(self):
+        root = self.make_root("Root 66T")
+        token = root["links"]["subscription"]
+        for fmt in (None, "singbox", "clash"):
+            status, headers, _ = self.fetch_sub_full(token, fmt)
+            self.assertEqual(status, 200, fmt)
+            title = headers.get("profile-title")
+            self.assertIsNotNone(title, fmt)
+            raw = (
+                title[len("base64:"):]
+                if title.startswith("base64:")
+                else title
+            )
+            self.assertEqual(base64.b64decode(raw).decode(), "J4M")
+        # A dead token still serves nothing, titled or not.
+        status, _, _ = self.fetch_sub_full("f" * 32)
+        self.assertEqual(status, 404)
+
 
 class Stage65YellowEdgeTest(unittest.TestCase):
     """Stage 6.5 with J4M_EDGE_YELLOW_* configured: yellow traffic
@@ -1094,6 +1191,80 @@ class Stage65YellowEdgeTest(unittest.TestCase):
         self.assertEqual(code, 409, obj)
         self.assertEqual(obj["user_id"], walkin["user"]["id"])
         self.assertEqual(pub["id"], walkin["user"]["parent_id"])
+
+
+class Stage66MigrationTest(unittest.TestCase):
+    """Stage 6.6 migration, in-process: a database written before
+    user codes existed gains the column, every legacy user is
+    backfilled exactly once with a unique code, and the codes are
+    stable across restarts (never re-rolled)."""
+
+    # The users table as the earliest stages wrote it: no telegram_id,
+    # no segment, no user_code. Core's CREATE TABLE IF NOT EXISTS
+    # leaves it standing; _migrate must bring it up to date.
+    LEGACY_USERS = """
+    CREATE TABLE users (
+        id INTEGER PRIMARY KEY,
+        parent_id INTEGER REFERENCES users(id),
+        display_name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at REAL NOT NULL
+    );
+    """
+
+    def _legacy_db(self):
+        tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(tmp.name, "legacy.db")
+        db = sqlite3.connect(path)
+        db.executescript(self.LEGACY_USERS)
+        db.execute(
+            "INSERT INTO users (id, parent_id, display_name, status,"
+            " created_at) VALUES (1, NULL, 'Legacy One', 'active', 1.0)"
+        )
+        db.execute(
+            "INSERT INTO users (id, parent_id, display_name, status,"
+            " created_at) VALUES (2, 1, 'Legacy Two', 'active', 2.0)"
+        )
+        db.commit()
+        db.close()
+        return tmp, path
+
+    def test_backfill_assigns_unique_codes_once(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "core"))
+        import j4m_core
+
+        tmp, path = self._legacy_db()
+        try:
+            core = j4m_core.Core(path)
+            one = core._user_dict(1)
+            two = core._user_dict(2)
+            self.assertIsNotNone(
+                USER_CODE_RE.match(one["user_code"]), one["user_code"]
+            )
+            self.assertIsNotNone(
+                USER_CODE_RE.match(two["user_code"]), two["user_code"]
+            )
+            self.assertNotEqual(one["user_code"], two["user_code"])
+            # A restart must not re-roll them.
+            core2 = j4m_core.Core(path)
+            self.assertEqual(
+                core2._user_dict(1)["user_code"], one["user_code"]
+            )
+            self.assertEqual(
+                core2._user_dict(2)["user_code"], two["user_code"]
+            )
+            # Users minted after the migration get fresh codes too.
+            code, obj = core2.create_root("Fresh Root")
+            self.assertEqual(code, 201, obj)
+            self.assertIsNotNone(
+                USER_CODE_RE.match(obj["user"]["user_code"])
+            )
+            self.assertNotIn(
+                obj["user"]["user_code"],
+                {one["user_code"], two["user_code"]},
+            )
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

@@ -111,7 +111,7 @@ def render_clash_yaml(access: UserAccess) -> str:
         builder = _BUILDERS.get(protocol)
         if builder is None:
             continue
-        name = f"{access.label}-{protocol}"
+        name = access.display_name(protocol)
         names.append(name)
         lines.extend(builder(access, name))
     lines += [

@@ -28,7 +28,7 @@ def _vless_outbound(access: UserAccess) -> dict:
     e = access.edge
     return {
         "type": "vless",
-        "tag": "vless-out",
+        "tag": access.display_name(PROTOCOL_VLESS),
         "server": e.host,
         "server_port": e.vless_port,
         "uuid": access.vless_uuid,
@@ -50,7 +50,7 @@ def _hysteria2_outbound(access: UserAccess) -> dict:
     e = access.edge
     return {
         "type": "hysteria2",
-        "tag": "hysteria2-out",
+        "tag": access.display_name(PROTOCOL_HYSTERIA2),
         "server": e.host,
         "server_port": e.hysteria2_port,
         "password": access.hysteria2_password,
@@ -67,7 +67,7 @@ def _tuic_outbound(access: UserAccess) -> dict:
     e = access.edge
     return {
         "type": "tuic",
-        "tag": "tuic-out",
+        "tag": access.display_name(PROTOCOL_TUIC),
         "server": e.host,
         "server_port": e.tuic_port,
         "uuid": access.tuic_uuid,

@@ -36,6 +36,20 @@ ENGINE_PROTOCOLS = {
 }
 ENGINES = tuple(ENGINE_PROTOCOLS)
 
+# Display names (stage 6.6, the owner's decision of 28 Dec 2026):
+# every config a user sees is named brand + protocol + the user's
+# short code — "J4M · VLESS · K7X2". Readable in every app, the three
+# protocols are distinguishable at a glance, one user's configs share
+# one code (so a leaked config names its owner by code), and a real
+# name never appears. The code itself is minted by the core and
+# carried on the model like any other per-user fact.
+PROTOCOL_DISPLAY_NAMES = {
+    PROTOCOL_VLESS: "VLESS",
+    PROTOCOL_HYSTERIA2: "HYSTERIA2",
+    PROTOCOL_TUIC: "TUIC",
+}
+NAME_SEPARATOR = " · "
+
 
 @dataclass(frozen=True)
 class RealityParams:
@@ -84,6 +98,24 @@ class UserAccess:
     edge: EdgeEndpoint
     reality: RealityParams
     protocols: tuple = field(default=ALL_PROTOCOLS)
+    # The user's short public code (stage 6.6): stable per user,
+    # minted once by the core, meaningless on its own. Empty only for
+    # hand-built models in tests written before codes existed.
+    user_code: str = ""
 
     def enabled(self, protocol):
         return protocol in self.protocols
+
+    def display_name(self, protocol):
+        """The human name of this user's config for one protocol:
+        brand + protocol + user code ("J4M · VLESS · K7X2"). Every
+        renderer — link fragment, sing-box tag, Clash proxy name —
+        uses this one function, so a user's configs are named
+        identically in every format."""
+        parts = [
+            self.label,
+            PROTOCOL_DISPLAY_NAMES.get(protocol, protocol.upper()),
+        ]
+        if self.user_code:
+            parts.append(self.user_code)
+        return NAME_SEPARATOR.join(parts)

@@ -45,6 +45,7 @@ SNI = "www.example.com"
 def make_access(**overrides):
     access = UserAccess(
         label="J4M",
+        user_code="K7X2",
         vless_uuid=VLESS_UUID,
         hysteria2_password=HY2_PW,
         tuic_uuid=TUIC_UUID,
@@ -92,7 +93,7 @@ class ShareLinkTest(unittest.TestCase):
         self.assertEqual(q["sid"], TEST_SID)
         self.assertEqual(q["type"], "tcp")
         self.assertEqual(q["flow"], "xtls-rprx-vision")
-        self.assertEqual(unquote(parts.fragment), "J4M")
+        self.assertEqual(unquote(parts.fragment), "J4M · VLESS · K7X2")
 
     def test_hysteria2_link(self):
         parts, q = parse(render_links(make_access())[1])
@@ -100,6 +101,9 @@ class ShareLinkTest(unittest.TestCase):
         self.assertEqual(parts.port, 443)
         self.assertEqual(q["sni"], EDGE_HOST)  # TLS name defaults to host
         self.assertNotIn("insecure", q)
+        self.assertEqual(
+            unquote(parts.fragment), "J4M · HYSTERIA2 · K7X2"
+        )
 
     def test_hysteria2_link_marks_insecure_only_when_asked(self):
         edge = EdgeEndpoint(host=EDGE_HOST, allow_insecure=True)
@@ -115,6 +119,33 @@ class ShareLinkTest(unittest.TestCase):
         self.assertEqual(q["udp_relay_mode"], "native")
         self.assertEqual(q["alpn"], "h3")
         self.assertEqual(q["sni"], EDGE_HOST)
+        self.assertEqual(unquote(parts.fragment), "J4M · TUIC · K7X2")
+
+    def test_all_links_share_one_code_and_carry_no_real_name(self):
+        # Stage 6.6: one user, one code, on all three configs — and
+        # the pattern is brand + protocol + code, nothing personal.
+        access = make_access()
+        fragments = [
+            unquote(urlparse(link).fragment)
+            for link in render_links(access)
+        ]
+        self.assertEqual(
+            fragments,
+            [
+                "J4M · VLESS · K7X2",
+                "J4M · HYSTERIA2 · K7X2",
+                "J4M · TUIC · K7X2",
+            ],
+        )
+        # A different user's code changes every name, and only there.
+        other = make_access(user_code="M4ZD9")
+        other_fragments = [
+            unquote(urlparse(link).fragment)
+            for link in render_links(other)
+        ]
+        for mine, theirs in zip(fragments, other_fragments):
+            self.assertNotEqual(mine, theirs)
+            self.assertTrue(theirs.endswith("M4ZD9"))
 
     def test_enabled_protocols_are_respected(self):
         links = render_links(make_access(protocols=("vless",)))
@@ -189,9 +220,15 @@ class SingboxClientRendererTest(unittest.TestCase):
         )
         selector = cfg["outbounds"][0]
         self.assertEqual(selector["type"], "selector")
+        # Stage 6.6: outbound tags are the display names — the same
+        # strings the share links carry as fragments.
         self.assertEqual(
             set(selector["outbounds"]),
-            {"vless-out", "hysteria2-out", "tuic-out"},
+            {
+                "J4M · VLESS · K7X2",
+                "J4M · HYSTERIA2 · K7X2",
+                "J4M · TUIC · K7X2",
+            },
         )
         self.assertEqual(cfg["route"]["final"], "proxy")
         # Round-trips as JSON (what the core serves).
@@ -232,6 +269,40 @@ class ClashRendererTest(unittest.TestCase):
         self.assertIn("type: vless", text)
         self.assertNotIn("hysteria2", text)
         self.assertNotIn("tuic", text)
+
+    def test_yaml_proxy_names_are_the_display_names(self):
+        # Stage 6.6: each proxy's name is the display name (the YAML
+        # renderer double-quotes it — it contains spaces and "·" —
+        # which is exactly json.dumps' output), and the select group
+        # references those same names.
+        text = render_clash_yaml(make_access())
+        for name in (
+            "J4M · VLESS · K7X2",
+            "J4M · HYSTERIA2 · K7X2",
+            "J4M · TUIC · K7X2",
+        ):
+            self.assertIn(f"- name: {json.dumps(name)}", text)
+            self.assertIn(f"- {json.dumps(name)}", text)  # in the group
+
+
+class DisplayNameConsistencyTest(unittest.TestCase):
+    def test_link_json_and_yaml_names_match(self):
+        # One user, three formats, one set of names (stage 6.6).
+        access = make_access()
+        link_names = {
+            unquote(urlparse(link).fragment)
+            for link in render_links(access)
+        }
+        cfg = render_singbox_client(access)
+        json_names = {
+            o["tag"]
+            for o in cfg["outbounds"]
+            if o["type"] in ("vless", "hysteria2", "tuic")
+        }
+        self.assertEqual(link_names, json_names)
+        yaml_text = render_clash_yaml(access)
+        for name in link_names:
+            self.assertIn(json.dumps(name), yaml_text)
 
 
 if __name__ == "__main__":
