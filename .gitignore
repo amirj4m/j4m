@@ -1,0 +1,9 @@
+# Secrets and local state never enter this repo (design rule, question 6).
+.env
+*.env
+*.key
+*.pem
+*.db
+*.sqlite3
+__pycache__/
+*.pyc
