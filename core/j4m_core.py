@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""J4M core service.
+
+The single writer of all J4M state (design question 4: "only one door").
+Users and the invite tree, the two permanent links per user, segments,
+nodes, edges, costs and the event log live in one SQLite database, and
+the only process allowed to write it is this one. The bot, the panel and
+the node agents talk to the core through this internal HTTP API; they
+never touch the data directly.
+
+Standard library only, so it runs anywhere Python 3 does.
+
+Environment:
+    J4M_CORE_TOKEN   bearer token for the internal API (required)
+    J4M_CORE_DB      SQLite path (default: j4m-core.db)
+    J4M_CORE_HOST    bind host (default: 127.0.0.1)
+    J4M_CORE_PORT    bind port (default: 8787)
+    J4M_RESET_COOLDOWN_SECONDS  reset cooldown override (default: 3600)
+"""
+
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    parent_id INTEGER REFERENCES users(id),
+    display_name TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (
+    token TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'live',
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'live',
+    created_at REAL NOT NULL,
+    revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS segments (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nodes (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    segment_id INTEGER REFERENCES segments(id),
+    status TEXT NOT NULL DEFAULT 'active'
+);
+CREATE TABLE IF NOT EXISTS edges (
+    id INTEGER PRIMARY KEY,
+    node_id INTEGER REFERENCES nodes(id),
+    address TEXT,
+    status TEXT NOT NULL DEFAULT 'active'
+);
+CREATE TABLE IF NOT EXISTS costs (
+    id INTEGER PRIMARY KEY,
+    node_id INTEGER REFERENCES nodes(id),
+    label TEXT,
+    amount_eur REAL,
+    period TEXT,
+    renewal_date TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+"""
+
+
+def now():
+    return time.time()
+
+
+def new_token():
+    return secrets.token_hex(16)
+
+
+class Core:
+    """Owns the database. Every mutation goes through here, under one
+    lock, so the single-writer law holds even with a threading server."""
+
+    def __init__(self, db_path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock:
+            self.db.executescript(SCHEMA)
+            self.db.commit()
+
+    # -- helpers ------------------------------------------------------
+    def _event(self, kind, payload):
+        self.db.execute(
+            "INSERT INTO events (ts, kind, payload) VALUES (?, ?, ?)",
+            (now(), kind, json.dumps(payload)),
+        )
+
+    def _mint_links(self, user_id):
+        sub, inv = new_token(), new_token()
+        t = now()
+        self.db.execute(
+            "INSERT INTO subscriptions (token, user_id, status, created_at)"
+            " VALUES (?, ?, 'live', ?)",
+            (sub, user_id, t),
+        )
+        self.db.execute(
+            "INSERT INTO invites (token, owner_id, status, created_at)"
+            " VALUES (?, ?, 'live', ?)",
+            (inv, user_id, t),
+        )
+        return {"subscription": sub, "invite": inv}
+
+    def _create_user(self, parent_id, display_name):
+        cur = self.db.execute(
+            "INSERT INTO users (parent_id, display_name, status, created_at)"
+            " VALUES (?, ?, 'active', ?)",
+            (parent_id, display_name, now()),
+        )
+        user_id = cur.lastrowid
+        links = self._mint_links(user_id)
+        return self._user_dict(user_id), links
+
+    def _user_dict(self, user_id):
+        row = self.db.execute(
+            "SELECT * FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def _live_token(self, table, column, user_id):
+        row = self.db.execute(
+            f"SELECT token FROM {table} WHERE {column} = ? AND status = 'live'",
+            (user_id,),
+        ).fetchone()
+        return row["token"] if row else None
+
+    def _last_reset_ts(self, kind, user_id):
+        rows = self.db.execute(
+            "SELECT ts, payload FROM events WHERE kind = ? ORDER BY ts DESC",
+            (kind,),
+        ).fetchall()
+        for r in rows:
+            if json.loads(r["payload"]).get("user_id") == user_id:
+                return r["ts"]
+        return None
+
+    # -- operations (each returns (status_code, dict)) -----------------
+    def create_root(self, display_name):
+        with self.lock:
+            user, links = self._create_user(None, display_name)
+            self._event("root_created", {"user_id": user["id"]})
+            self.db.commit()
+            return 201, {"user": user, "links": links}
+
+    def register(self, invite_token, display_name):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM invites WHERE token = ? AND status = 'live'",
+                (invite_token,),
+            ).fetchone()
+            if row is None:
+                return 400, {"error": "invalid or revoked invite"}
+            parent_id = row["owner_id"]
+            user, links = self._create_user(parent_id, display_name)
+            self._event(
+                "user_registered",
+                {"user_id": user["id"], "parent_id": parent_id},
+            )
+            self.db.commit()
+            return 201, {"user": user, "links": links}
+
+    def get_user(self, user_id):
+        with self.lock:
+            user = self._user_dict(user_id)
+            if user is None:
+                return 404, {"error": "no such user"}
+            return 200, {"user": user}
+
+    def get_links(self, user_id):
+        with self.lock:
+            if self._user_dict(user_id) is None:
+                return 404, {"error": "no such user"}
+            return 200, {
+                "user_id": user_id,
+                "links": {
+                    "subscription": self._live_token(
+                        "subscriptions", "user_id", user_id
+                    ),
+                    "invite": self._live_token("invites", "owner_id", user_id),
+                },
+            }
+
+    def _reset(self, user_id, table, column, kind):
+        with self.lock:
+            if self._user_dict(user_id) is None:
+                return 404, {"error": "no such user"}
+            last = self._last_reset_ts(kind, user_id)
+            if last is not None and now() - last < RESET_COOLDOWN_SECONDS:
+                return 429, {
+                    "error": "reset cooldown",
+                    "retry_after_seconds": int(
+                        RESET_COOLDOWN_SECONDS - (now() - last)
+                    ),
+                }
+            old = self._live_token(table, column, user_id)
+            if old is None:
+                return 404, {"error": "no live token to reset"}
+            self.db.execute(
+                f"UPDATE {table} SET status = 'revoked', revoked_at = ?"
+                " WHERE token = ?",
+                (now(), old),
+            )
+            token = new_token()
+            self.db.execute(
+                f"INSERT INTO {table} (token, {column}, status, created_at)"
+                " VALUES (?, ?, 'live', ?)",
+                (token, user_id, now()),
+            )
+            self._event(kind, {"user_id": user_id})
+            self.db.commit()
+            key = "subscription" if table == "subscriptions" else "invite"
+            return 200, {"user_id": user_id, key: token}
+
+    def reset_subscription(self, user_id):
+        # Old subscription dies instantly; exactly one live config per user.
+        return self._reset(
+            user_id, "subscriptions", "user_id", "subscription_reset"
+        )
+
+    def reset_invite(self, user_id):
+        # Only the door changes. The tree does not: children keep their
+        # parent, because parentage lives on the users table, not on the
+        # invite token.
+        return self._reset(user_id, "invites", "owner_id", "invite_reset")
+
+    def list_events(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, ts, kind, payload FROM events ORDER BY id"
+            ).fetchall()
+            return 200, {
+                "events": [
+                    {
+                        "id": r["id"],
+                        "ts": r["ts"],
+                        "kind": r["kind"],
+                        "payload": json.loads(r["payload"]),
+                    }
+                    for r in rows
+                ]
+            }
+
+
+def make_handler(core, api_token):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # keep test output clean
+            pass
+
+        def _send(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authed(self):
+            return self.headers.get("Authorization") == f"Bearer {api_token}"
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length == 0:
+                return {}
+            try:
+                return json.loads(self.rfile.read(length) or b"{}")
+            except json.JSONDecodeError:
+                return None
+
+        def do_GET(self):
+            if self.path == "/health":
+                return self._send(200, {"ok": True})
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
+            parts = [p for p in self.path.split("/") if p]
+            if parts == ["events"]:
+                code, obj = core.list_events()
+                return self._send(code, obj)
+            if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
+                code, obj = core.get_user(int(parts[1]))
+                return self._send(code, obj)
+            if (
+                len(parts) == 3
+                and parts[0] == "users"
+                and parts[1].isdigit()
+                and parts[2] == "links"
+            ):
+                code, obj = core.get_links(int(parts[1]))
+                return self._send(code, obj)
+            return self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self._authed():
+                return self._send(401, {"error": "unauthorized"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "invalid json"})
+            if self.path == "/admin/roots":
+                name = body.get("display_name")
+                if not name:
+                    return self._send(400, {"error": "display_name required"})
+                code, obj = core.create_root(name)
+                return self._send(code, obj)
+            if self.path == "/register":
+                token = body.get("invite_token")
+                name = body.get("display_name")
+                if not token or not name:
+                    return self._send(
+                        400, {"error": "invite_token and display_name required"}
+                    )
+                code, obj = core.register(token, name)
+                return self._send(code, obj)
+            if self.path in ("/subscriptions/reset", "/invites/reset"):
+                user_id = body.get("user_id")
+                if not isinstance(user_id, int):
+                    return self._send(400, {"error": "user_id required"})
+                if self.path == "/subscriptions/reset":
+                    code, obj = core.reset_subscription(user_id)
+                else:
+                    code, obj = core.reset_invite(user_id)
+                return self._send(code, obj)
+            return self._send(404, {"error": "not found"})
+
+    return Handler
+
+
+def main():
+    api_token = os.environ.get("J4M_CORE_TOKEN")
+    if not api_token:
+        raise SystemExit("J4M_CORE_TOKEN is not set; refusing to start")
+    db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
+    host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
+    port = int(os.environ.get("J4M_CORE_PORT", "8787"))
+    core = Core(db_path)
+    server = ThreadingHTTPServer((host, port), make_handler(core, api_token))
+    print(f"J4M core listening on {host}:{port} (db: {db_path})")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
