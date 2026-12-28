@@ -30,6 +30,19 @@ placeholders, not live values):
     J4M_REALITY_PUBLIC_KEY   REALITY public key of the segment
     J4M_REALITY_SHORT_ID     REALITY short id of the segment
     J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.example.com)
+
+Node-facing routes (used by node_agent, stage 3):
+
+    GET  /nodes/config      everything a node needs to render its server
+                            config: the active users' per-protocol
+                            credentials and the segment's deployment
+                            values. The REALITY private key is NOT here
+                            — it is generated on the node and never
+                            leaves it; the core only holds the public
+                            half (for client links).
+    POST /nodes/heartbeat   {"node": "<name>"} — recorded as an event;
+                            the panel (stage 7) will read liveness from
+                            these.
 """
 
 import base64
@@ -362,6 +375,43 @@ class Core:
         # invite token.
         return self._reset(user_id, "invites", "owner_id", "invite_reset")
 
+    # -- node-facing operations ---------------------------------------
+    def node_config(self):
+        """Everything a node agent needs to render its server config.
+
+        Users come from the credentials table (the engine identities);
+        deployment values come from this process's environment — the
+        same values the subscription links are rendered from, so the
+        server side and the client side can never drift apart.
+        """
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT c.vless_uuid, c.hysteria2_password, c.tuic_uuid,"
+                " c.tuic_password FROM credentials c"
+                " JOIN users u ON u.id = c.user_id"
+                " WHERE u.status = 'active' ORDER BY c.user_id"
+            ).fetchall()
+            return 200, {
+                "edge": {
+                    "host": self.edge.host,
+                    "vless_port": self.edge.vless_port,
+                    "hysteria2_port": self.edge.hysteria2_port,
+                    "tuic_port": self.edge.tuic_port,
+                    "tls_server_name": self.edge.tls_name(),
+                },
+                "reality": {
+                    "server_name": self.reality.server_name,
+                    "short_id": self.reality.short_id,
+                },
+                "users": [dict(r) for r in rows],
+            }
+
+    def node_heartbeat(self, node_name):
+        with self.lock:
+            self._event("node_heartbeat", {"node": node_name})
+            self.db.commit()
+            return 200, {"ok": True, "node": node_name}
+
     def list_events(self):
         with self.lock:
             rows = self.db.execute(
@@ -430,6 +480,9 @@ def make_handler(core, api_token):
             if parts == ["events"]:
                 code, obj = core.list_events()
                 return self._send(code, obj)
+            if parts == ["nodes", "config"]:
+                code, obj = core.node_config()
+                return self._send(code, obj)
             if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
                 code, obj = core.get_user(int(parts[1]))
                 return self._send(code, obj)
@@ -463,6 +516,12 @@ def make_handler(core, api_token):
                         400, {"error": "invite_token and display_name required"}
                     )
                 code, obj = core.register(token, name)
+                return self._send(code, obj)
+            if self.path == "/nodes/heartbeat":
+                name = body.get("node")
+                if not name:
+                    return self._send(400, {"error": "node required"})
+                code, obj = core.node_heartbeat(name)
                 return self._send(code, obj)
             if self.path in ("/subscriptions/reset", "/invites/reset"):
                 user_id = body.get("user_id")

@@ -350,6 +350,54 @@ class CoreTest(unittest.TestCase):
             creds_before["vless_uuid"],
         )
 
+    # -- stage 3: node-facing routes ------------------------------------
+
+    def test_node_config_lists_active_users_credentials(self):
+        root = self.make_root("Root K")
+        code, child = self.call(
+            "POST",
+            "/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "display_name": "Child K",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        code, cfg = self.call("GET", "/nodes/config")
+        self.assertEqual(code, 200)
+        uuids = {u["vless_uuid"] for u in cfg["users"]}
+        self.assertIn(
+            self.credentials_of(root["user"]["id"])["vless_uuid"], uuids
+        )
+        self.assertIn(
+            self.credentials_of(child["user"]["id"])["vless_uuid"], uuids
+        )
+        for u in cfg["users"]:
+            self.assertTrue(u["hysteria2_password"])
+            self.assertTrue(u["tuic_uuid"])
+            self.assertTrue(u["tuic_password"])
+        # Deployment values match what subscription links are made from,
+        # and the REALITY private key is never served to anyone.
+        self.assertEqual(cfg["edge"]["host"], EDGE_HOST)
+        self.assertEqual(cfg["reality"]["server_name"], REALITY_SNI)
+        self.assertEqual(cfg["reality"]["short_id"], REALITY_SID)
+        self.assertNotIn("private", json.dumps(cfg).lower())
+
+    def test_node_heartbeat_writes_event(self):
+        code, obj = self.call(
+            "POST", "/nodes/heartbeat", {"node": "test-node-1"}
+        )
+        self.assertEqual(code, 200, obj)
+        code, obj = self.call("GET", "/events")
+        self.assertEqual(code, 200)
+        beats = [
+            e
+            for e in obj["events"]
+            if e["kind"] == "node_heartbeat"
+            and e["payload"].get("node") == "test-node-1"
+        ]
+        self.assertTrue(beats)
+
     def test_unauthorized_is_rejected(self):
         req = urllib.request.Request(self.base + "/events", method="GET")
         try:
