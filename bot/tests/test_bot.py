@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the J4M Telegram bot.
+
+The bot logic runs in-process against a FakeTransport (no Telegram
+network), but the core is the REAL core service booted on a local
+port with a temp database — so registration, binding, resets and
+cooldowns are exercised exactly as production will run them.
+Standard library only:  python3 -m unittest bot.tests.test_bot -v
+"""
+
+import importlib.util
+import itertools
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+REPO_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+CORE_PY = os.path.join(REPO_ROOT, "core", "j4m_core.py")
+BOT_PY = os.path.join(REPO_ROOT, "bot", "j4m_bot.py")
+
+MAIN_TOKEN = "throwaway-main-token"  # test-only values, never real
+BOT_CORE_TOKEN = "throwaway-bot-token"
+BOT_USERNAME = "j4m_test_bot"
+SUB_BASE = "http://sub.example.invalid"
+ADMIN_TID = 424242
+
+_spec = importlib.util.spec_from_file_location("j4m_bot", BOT_PY)
+j4m_bot = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(j4m_bot)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class FakeTransport:
+    """Records everything the bot sends; answers callbacks silently."""
+
+    def __init__(self):
+        self.sent = []  # {"chat_id", "text", "markup"}
+        self.answered = []
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        self.sent.append(
+            {"chat_id": chat_id, "text": text, "markup": reply_markup}
+        )
+
+    def answer_callback(self, callback_id, text=None):
+        self.answered.append(callback_id)
+
+    def texts(self):
+        return [m["text"] for m in self.sent]
+
+    def all_text(self):
+        return "\n".join(self.texts())
+
+    def clear(self):
+        self.sent.clear()
+        self.answered.clear()
+
+
+class BotTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=MAIN_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_CORE_TOKEN,
+            J4M_CORE_DB=os.path.join(cls.tmp.name, "test-core.db"),
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST="edge1.example.invalid",
+            J4M_REALITY_PUBLIC_KEY=(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ),
+            J4M_REALITY_SHORT_ID="0123456789abcdef",
+            J4M_REALITY_SERVER_NAME="www.example.com",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=2):
+                    break
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.transport = FakeTransport()
+        self.bot = j4m_bot.Bot(
+            core=j4m_bot.CoreClient(self.base, BOT_CORE_TOKEN),
+            transport=self.transport,
+            username=BOT_USERNAME,
+            admin_ids=[ADMIN_TID],
+            sub_base=SUB_BASE,
+        )
+        self._ids = itertools.count(1)
+        # A main-token client for test-side administration/inspection.
+        self.admin_core = j4m_bot.CoreClient(self.base, MAIN_TOKEN)
+
+    # -- raw core helpers (main token) ----------------------------------
+    def raw(self, method, path, body=None, token=MAIN_TOKEN):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def make_root(self, name):
+        code, obj = self.raw("POST", "/admin/roots", {"display_name": name})
+        self.assertEqual(code, 201, obj)
+        return obj
+
+    def fetch_sub(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def root_created_count(self):
+        code, obj = self.raw("GET", "/events")
+        self.assertEqual(code, 200)
+        return len(
+            [e for e in obj["events"] if e["kind"] == "root_created"]
+        )
+
+    # -- update builders ---------------------------------------------------
+    def msg(self, tid, text, first_name="Sara"):
+        return {
+            "update_id": next(self._ids),
+            "message": {
+                "message_id": 1,
+                "from": {"id": tid, "first_name": first_name},
+                "chat": {"id": tid},
+                "text": text,
+            },
+        }
+
+    def cb(self, tid, data):
+        return {
+            "update_id": next(self._ids),
+            "callback_query": {
+                "id": f"cb-{next(self._ids)}",
+                "from": {"id": tid},
+                "message": {"chat": {"id": tid}, "message_id": 7},
+                "data": data,
+            },
+        }
+
+    def register_via_bot(self, tid, invite_token, name="Sara"):
+        self.bot.handle_update(
+            self.msg(tid, f"/start {invite_token}", name)
+        )
+        state = self.bot.core.telegram_state(tid)
+        self.assertIsNotNone(state)
+        return state
+
+    # -- the tests ---------------------------------------------------------
+
+    def test_stranger_without_invite_is_refused(self):
+        self.bot.handle_update(self.msg(1001, "/start"))
+        self.assertIn("لینک دعوت", self.transport.all_text())
+        self.assertIsNone(self.bot.core.telegram_state(1001))
+
+    def test_stranger_with_bad_invite_is_refused(self):
+        self.bot.handle_update(self.msg(1002, "/start " + "0" * 32))
+        self.assertIn("معتبر نیست", self.transport.all_text())
+        self.assertIsNone(self.bot.core.telegram_state(1002))
+
+    def test_invite_registration_binds_warns_and_shows_menu(self):
+        root = self.make_root("Root BT3")
+        user, links = self.register_via_bot(
+            1003, root["links"]["invite"]
+        )
+        self.assertEqual(user["parent_id"], root["user"]["id"])
+        self.assertEqual(user["telegram_id"], 1003)
+        # The red warning went out at issuance...
+        self.assertIn("باطل می‌شود", self.transport.all_text())
+        self.assertIn("🔴", self.transport.all_text())
+        # ...and a menu with the four buttons was shown.
+        markups = [m["markup"] for m in self.transport.sent if m["markup"]]
+        self.assertTrue(markups)
+        datas = [
+            btn["callback_data"]
+            for kb in markups
+            for row in kb["inline_keyboard"]
+            for btn in row
+        ]
+        for expected in ("sub", "invite", "reset_sub", "reset_invite"):
+            self.assertIn(expected, datas)
+
+    def test_known_user_start_gets_menu_no_duplicate(self):
+        root = self.make_root("Root BT4")
+        user, _ = self.register_via_bot(1004, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.msg(1004, "/start"))
+        again, _ = self.bot.core.telegram_state(1004)
+        self.assertEqual(again["id"], user["id"])
+        markups = [m["markup"] for m in self.transport.sent if m["markup"]]
+        self.assertTrue(markups)  # a menu was sent
+
+    def test_subscription_button_sends_my_url(self):
+        root = self.make_root("Root BT5")
+        _, links = self.register_via_bot(1005, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1005, "sub"))
+        expected = f"{SUB_BASE}/sub/{links['subscription']}"
+        self.assertIn(expected, self.transport.all_text())
+
+    def test_invite_button_sends_deep_link(self):
+        root = self.make_root("Root BT6")
+        _, links = self.register_via_bot(1006, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1006, "invite"))
+        expected = (
+            f"https://t.me/{BOT_USERNAME}?start={links['invite']}"
+        )
+        self.assertIn(expected, self.transport.all_text())
+
+    def test_reset_subscription_flow_kills_old_link(self):
+        root = self.make_root("Root BT7")
+        _, links = self.register_via_bot(1007, root["links"]["invite"])
+        old_token = links["subscription"]
+        self.assertEqual(self.fetch_sub(old_token), 200)
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1007, "reset_sub"))
+        self.assertIn("می‌میرد", self.transport.all_text())
+        self.bot.handle_update(self.cb(1007, "reset_sub_yes"))
+        _, new_links = self.bot.core.telegram_state(1007)
+        new_token = new_links["subscription"]
+        self.assertNotEqual(new_token, old_token)
+        self.assertIn(
+            f"{SUB_BASE}/sub/{new_token}", self.transport.all_text()
+        )
+        self.assertEqual(self.fetch_sub(old_token), 404)
+        self.assertEqual(self.fetch_sub(new_token), 200)
+
+    def test_reset_invite_flow_keeps_tree(self):
+        root = self.make_root("Root BT8")
+        parent, parent_links = self.register_via_bot(
+            1008, root["links"]["invite"], "Parent"
+        )
+        child, _ = self.register_via_bot(
+            1009, parent_links["invite"], "Child"
+        )
+        self.assertEqual(child["parent_id"], parent["id"])
+        old_invite = parent_links["invite"]
+
+        self.bot.handle_update(self.cb(1008, "reset_invite"))
+        self.bot.handle_update(self.cb(1008, "reset_invite_yes"))
+        _, new_links = self.bot.core.telegram_state(1008)
+        self.assertNotEqual(new_links["invite"], old_invite)
+
+        # The old invite is dead for new registrations...
+        code, _ = self.raw(
+            "POST",
+            "/register",
+            {"invite_token": old_invite, "display_name": "Latecomer"},
+        )
+        self.assertEqual(code, 400)
+        # ...the existing child kept its parent (the tree did not move)...
+        code, got = self.raw("GET", f"/users/{child['id']}")
+        self.assertEqual(got["user"]["parent_id"], parent["id"])
+        # ...and the new invite registers children under the same parent.
+        code, obj = self.raw(
+            "POST",
+            "/register",
+            {
+                "invite_token": new_links["invite"],
+                "display_name": "Child 2",
+            },
+        )
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["user"]["parent_id"], parent["id"])
+
+    def test_reset_cooldown_surfaces_in_persian(self):
+        root = self.make_root("Root BT9")
+        _, links = self.register_via_bot(1009 + 100, root["links"]["invite"])
+        tid = 1109
+        self.bot.handle_update(self.cb(tid, "reset_sub"))
+        self.bot.handle_update(self.cb(tid, "reset_sub_yes"))
+        _, after_first = self.bot.core.telegram_state(tid)
+        self.assertNotEqual(
+            after_first["subscription"], links["subscription"]
+        )
+        self.transport.clear()
+        # Immediately again: the core's cooldown must surface, in
+        # Persian, and no new token may be issued.
+        self.bot.handle_update(self.cb(tid, "reset_sub"))
+        self.bot.handle_update(self.cb(tid, "reset_sub_yes"))
+        self.assertIn("کول‌داون", self.transport.all_text())
+        _, after_second = self.bot.core.telegram_state(tid)
+        self.assertEqual(
+            after_second["subscription"], after_first["subscription"]
+        )
+
+    def test_non_admin_cannot_mint_root(self):
+        root = self.make_root("Root BT10")
+        self.register_via_bot(1010, root["links"]["invite"])
+        before = self.root_created_count()
+        self.transport.clear()
+        self.bot.handle_update(self.msg(1010, "/root"))
+        self.bot.handle_update(self.msg(1010, "Sneaky Root"))
+        self.assertEqual(self.root_created_count(), before)
+        self.assertNotIn("/sub/", self.transport.all_text())
+
+    def test_admin_mints_root_and_receives_both_links(self):
+        before = self.root_created_count()
+        self.bot.handle_update(self.msg(ADMIN_TID, "/root"))
+        self.assertIn("نام ریشه", self.transport.all_text())
+        self.transport.clear()
+        self.bot.handle_update(self.msg(ADMIN_TID, "Root Via Bot"))
+        text = self.transport.all_text()
+        self.assertIn("ساخته شد", text)
+        self.assertEqual(self.root_created_count(), before + 1)
+        # Both links were handed over, and the subscription one works.
+        sub_line = [
+            line for line in text.splitlines() if "/sub/" in line
+        ]
+        self.assertTrue(sub_line)
+        token = sub_line[0].rsplit("/", 1)[-1].strip()
+        self.assertEqual(self.fetch_sub(token), 200)
+        self.assertIn(
+            f"https://t.me/{BOT_USERNAME}?start=", text
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

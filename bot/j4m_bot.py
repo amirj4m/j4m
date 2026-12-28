@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""J4M Telegram bot — the only issuance surface (design §۴.۶).
+
+The bot mints nothing on its own. It holds no state and never touches
+a database: every read and every mutation goes through the core's
+internal API, authenticated with the bot's own core credential
+(J4M_CORE_BOT_TOKEN on the core side). The single-writer law holds —
+the core is the only writer; the bot is a remote control with a
+Persian face.
+
+Issuance law (from the design, not negotiable in code):
+  * A stranger gets nothing. Registration happens only through a
+    live invite deep link (t.me/<bot>?start=<invite_token>), and the
+    new user becomes the invite owner's child in the tree.
+  * One Telegram account binds to exactly one user (the core enforces
+    it; the bot just shows the result).
+  * Every user has exactly two permanent links — subscription and
+    invite — and the bot hands out those, never fresh configs.
+  * At issuance the bot shows the red anti-sharing warning: the
+    config is for one person's own devices, under a simultaneous-use
+    ceiling; breaching the ceiling revokes that config. Sharing the
+    INVITE link is unlimited and never punished.
+  * Resets (subscription and invite) ask for confirmation, call the
+    core (which enforces the cooldown and logs the event), and the
+    cooldown is surfaced to the user in Persian.
+  * Roots are minted only by an admin (J4M_BOT_ADMIN_IDS) through
+    /root. For everyone else the command does not exist.
+
+Anti-sharing ceiling — honest scope note: what lives here today is
+the warning at issuance plus the revocation plumbing (the resets and
+the core's revoke paths). Live per-user connection counting needs
+engine statistics and lands with the panel/stats work in stage 7;
+nothing in this file pretends to count connections.
+
+Standard library only: Telegram is spoken over HTTPS long polling
+with urllib — no webhook, no third-party packages.
+
+Environment:
+    J4M_BOT_TOKEN       Telegram bot token from BotFather. If empty,
+                        the bot logs a clear "waiting for token"
+                        message and exits — the staged state until
+                        the owner fills it in (with vi, in bot.env).
+    J4M_BOT_USERNAME    the bot's @username, for invite deep links
+    J4M_BOT_ADMIN_IDS   comma-separated Telegram IDs allowed to mint
+                        roots with /root (Amir only)
+    J4M_CORE_URL        core base URL, e.g. http://127.0.0.1:8787
+    J4M_CORE_TOKEN      the bot's own credential for the core API
+    J4M_PUBLIC_SUB_BASE public base the subscription links hang off,
+                        e.g. https://sub.example.invalid — the user-
+                        facing URL is {base}/sub/{token}
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+# ---------------------------------------------------------------------
+# Persian texts. Firm where the design is firm (the warning), warm
+# everywhere else.
+# ---------------------------------------------------------------------
+
+WARNING_TEXT = (
+    "🔴 هشدار مهم — این کانفیگ فقط برای خودت است.\n\n"
+    "برای هر حساب یک سقف مصرف هم‌زمان هست، به اندازهٔ دستگاه‌های "
+    "خودت (گوشی، لپ‌تاپ، گوشی دومت). اگر کانفیگت را به کس دیگری "
+    "بدهی و مصرف هم‌زمان از سقف بگذرد، همین کانفیگ باطل می‌شود.\n\n"
+    "اگر می‌خواهی به کسی دسترسی بدهی، لینک دعوتت را برایش بفرست؛ "
+    "پخش لینک دعوت آزاد و نامحدود است و هیچ‌وقت جریمه ندارد."
+)
+
+REFUSAL_TEXT = (
+    "سلام! 👋\n\n"
+    "برای گرفتن کانفیگ J4M باید با یک لینک دعوت وارد شوی. اگر کسی "
+    "لینک دعوت برایت فرستاده، روی همان لینک بزن و دکمهٔ Start را "
+    "فشار بده.\n\n"
+    "اگر لینک دعوت نداری، از یکی از کاربرهای J4M بخواه لینک دعوتش "
+    "را برایت بفرستد."
+)
+
+BAD_INVITE_TEXT = (
+    "این لینک دعوت معتبر نیست — یا اشتباه کپی شده، یا صاحبش آن را "
+    "ریست کرده است.\n\n"
+    "از کسی که دعوتت کرده بخواه لینک دعوت تازه‌اش را برایت بفرستد."
+)
+
+WELCOME_TEXT = "خوش آمدی! 🌿\nکانفیگت ساخته شد. این منوی توست:"
+
+MENU_TEXT = "یکی را انتخاب کن:"
+
+ASK_RESET_SUB_TEXT = (
+    "♻️ ریست لینک اشتراک\n\n"
+    "لینک فعلی‌ات همین حالا می‌میرد و یک لینک تازه می‌گیری. "
+    "دستگاه‌هایی که با لینک قبلی وصل‌اند قطع می‌شوند و باید لینک "
+    "تازه را در آن‌ها وارد کنی.\n\n"
+    "مطمئنی؟"
+)
+
+ASK_RESET_INVITE_TEXT = (
+    "♻️ ریست لینک دعوت\n\n"
+    "لینک دعوت فعلی‌ات می‌میرد و یک لینک تازه می‌گیری.\n\n"
+    "خیالت راحت: درختت و کسانی که تا حالا دعوت کرده‌ای هیچ تغییری "
+    "نمی‌کنند؛ فقط درِ دعوت عوض می‌شود.\n\n"
+    "مطمئنی؟"
+)
+
+CANCELLED_TEXT = "لغو شد. ✅"
+
+ROOT_ASK_NAME_TEXT = "نام ریشهٔ تازه را بفرست:"
+
+_FA_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
+
+
+def fa_num(n):
+    return "".join(_FA_DIGITS[int(d)] if d.isdigit() else d for d in str(n))
+
+
+def fa_duration(seconds):
+    seconds = int(seconds)
+    if seconds >= 3600:
+        h, rem = divmod(seconds, 3600)
+        m = rem // 60
+        if m:
+            return f"{fa_num(h)} ساعت و {fa_num(m)} دقیقه"
+        return f"{fa_num(h)} ساعت"
+    if seconds >= 60:
+        return f"{fa_num(seconds // 60)} دقیقه"
+    return f"{fa_num(seconds)} ثانیه"
+
+
+def cooldown_text(retry_after):
+    return (
+        "⏳ هنوز زود است؛ ریست لینک کول‌داون دارد.\n"
+        f"{fa_duration(retry_after)} دیگر دوباره تلاش کن."
+    )
+
+
+def menu_keyboard():
+    return {
+        "inline_keyboard": [
+            [{"text": "🔗 لینک اشتراک من", "callback_data": "sub"}],
+            [{"text": "💌 لینک دعوت من", "callback_data": "invite"}],
+            [{"text": "♻️ ریست لینک اشتراک", "callback_data": "reset_sub"}],
+            [
+                {
+                    "text": "♻️ ریست لینک دعوت",
+                    "callback_data": "reset_invite",
+                }
+            ],
+        ]
+    }
+
+
+def confirm_keyboard(action):
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "بله، ریست کن", "callback_data": f"{action}_yes"},
+                {"text": "انصراف", "callback_data": "menu"},
+            ]
+        ]
+    }
+
+
+# ---------------------------------------------------------------------
+# Core client — the bot's only door to state.
+# ---------------------------------------------------------------------
+
+
+class CoreClient:
+    def __init__(self, base_url, token):
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def _call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {self.token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            except Exception:
+                return e.code, {"error": "core error"}
+        except urllib.error.URLError:
+            return 0, {"error": "core unreachable"}
+
+    def telegram_state(self, telegram_id):
+        """(user, links) for a bound account, or None."""
+        code, obj = self._call("GET", f"/telegram/users/{telegram_id}")
+        if code == 200:
+            return obj["user"], obj["links"]
+        return None
+
+    def telegram_register(self, invite_token, telegram_id, display_name):
+        return self._call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": invite_token,
+                "telegram_id": telegram_id,
+                "display_name": display_name,
+            },
+        )
+
+    def reset_subscription(self, user_id):
+        return self._call(
+            "POST", "/subscriptions/reset", {"user_id": user_id}
+        )
+
+    def reset_invite(self, user_id):
+        return self._call("POST", "/invites/reset", {"user_id": user_id})
+
+    def create_root(self, display_name):
+        return self._call(
+            "POST", "/admin/roots", {"display_name": display_name}
+        )
+
+
+# ---------------------------------------------------------------------
+# Telegram transport — real one over urllib. Tests substitute a fake
+# with the same two methods the bot uses.
+# ---------------------------------------------------------------------
+
+
+class TelegramTransport:
+    def __init__(self, token):
+        self.api = f"https://api.telegram.org/bot{token}/"
+
+    def _call(self, method, payload):
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(self.api + method, data=data)
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            out = json.loads(resp.read())
+        if not out.get("ok"):
+            raise RuntimeError(f"telegram {method} failed: {out}")
+        return out["result"]
+
+    def get_updates(self, offset, timeout=30):
+        return self._call(
+            "getUpdates",
+            {"offset": offset, "timeout": timeout,
+             "allowed_updates": ["message", "callback_query"]},
+        )
+
+    def send_message(self, chat_id, text, reply_markup=None):
+        payload = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self._call("sendMessage", payload)
+
+    def answer_callback(self, callback_id, text=None):
+        payload = {"callback_query_id": callback_id}
+        if text:
+            payload["text"] = text
+        return self._call("answerCallbackQuery", payload)
+
+
+# ---------------------------------------------------------------------
+# The bot logic. Transport- and core-agnostic: handle_update() is the
+# single entry point, which is what the tests drive.
+# ---------------------------------------------------------------------
+
+
+class Bot:
+    def __init__(self, core, transport, username="", admin_ids=(),
+                 sub_base=""):
+        self.core = core
+        self.tg = transport
+        self.username = (username or "").lstrip("@")
+        self.admin_ids = {int(a) for a in admin_ids}
+        self.sub_base = (sub_base or "").rstrip("/")
+        # chat_id -> True while we wait for a root name from an admin.
+        self._pending_root_name = {}
+
+    # -- link builders -------------------------------------------------
+    def subscription_url(self, token):
+        if self.sub_base:
+            return f"{self.sub_base}/sub/{token}"
+        return token
+
+    def invite_link(self, token):
+        if self.username:
+            return f"https://t.me/{self.username}?start={token}"
+        return token
+
+    # -- helpers --------------------------------------------------------
+    def _send_menu(self, chat_id):
+        self.tg.send_message(chat_id, MENU_TEXT, menu_keyboard())
+
+    def _state(self, telegram_id):
+        return self.core.telegram_state(telegram_id)
+
+    @staticmethod
+    def _display_name(from_user):
+        first = (from_user.get("first_name") or "").strip()
+        last = (from_user.get("last_name") or "").strip()
+        name = f"{first} {last}".strip()
+        if name:
+            return name
+        if from_user.get("username"):
+            return "@" + from_user["username"]
+        return "کاربر تلگرام"
+
+    # -- update dispatch --------------------------------------------------
+    def handle_update(self, update):
+        if "callback_query" in update:
+            self._handle_callback(update["callback_query"])
+        elif "message" in update:
+            self._handle_message(update["message"])
+
+    # -- messages ---------------------------------------------------------
+    def _handle_message(self, message):
+        chat_id = message["chat"]["id"]
+        from_user = message.get("from") or {}
+        telegram_id = from_user.get("id")
+        text = (message.get("text") or "").strip()
+        if telegram_id is None:
+            return
+
+        # A pending admin conversation eats the next message as the
+        # root's name — before any command parsing.
+        if self._pending_root_name.pop(chat_id, False):
+            if text and not text.startswith("/"):
+                return self._mint_root(chat_id, text)
+            # A command instead of a name: fall through and handle it.
+
+        if text == "/start" or text.startswith("/start "):
+            payload = text[len("/start"):].strip() or None
+            return self._start(chat_id, telegram_id, from_user, payload)
+
+        if text == "/root" and telegram_id in self.admin_ids:
+            self._pending_root_name[chat_id] = True
+            return self.tg.send_message(chat_id, ROOT_ASK_NAME_TEXT)
+
+        # Anything else: known users get the menu, strangers get the
+        # refusal. (/root from a non-admin lands here too — for them
+        # the command simply does not exist.)
+        if self._state(telegram_id) is not None:
+            return self._send_menu(chat_id)
+        return self.tg.send_message(chat_id, REFUSAL_TEXT)
+
+    def _start(self, chat_id, telegram_id, from_user, payload):
+        # Log who knocked — the owner reads his own Telegram ID from
+        # this line after first contact, to fill J4M_BOT_ADMIN_IDS.
+        # (The payload is a credential; it is never logged.)
+        log(
+            f"/start telegram_id={telegram_id} "
+            f"payload={'yes' if payload else 'no'}"
+        )
+        state = self._state(telegram_id)
+        if state is not None:
+            # Already bound: the menu, whatever the payload says.
+            return self._send_menu(chat_id)
+        if not payload:
+            return self.tg.send_message(chat_id, REFUSAL_TEXT)
+        code, obj = self.core.telegram_register(
+            payload, telegram_id, self._display_name(from_user)
+        )
+        if code == 201:
+            self.tg.send_message(chat_id, WARNING_TEXT)
+            self.tg.send_message(chat_id, WELCOME_TEXT)
+            return self._send_menu(chat_id)
+        if code == 409:
+            # Bound between our state check and the register call.
+            return self._send_menu(chat_id)
+        return self.tg.send_message(chat_id, BAD_INVITE_TEXT)
+
+    def _mint_root(self, chat_id, name):
+        code, obj = self.core.create_root(name)
+        if code != 201:
+            return self.tg.send_message(
+                chat_id, "ساخت ریشه ناموفق بود؛ هسته خطا داد."
+            )
+        links = obj["links"]
+        text = (
+            f"✅ ریشهٔ «{name}» ساخته شد.\n\n"
+            "لینک اشتراک:\n"
+            f"{self.subscription_url(links['subscription'])}\n\n"
+            "لینک دعوت:\n"
+            f"{self.invite_link(links['invite'])}\n\n"
+            "هر دو را دستی به صاحبش برسان."
+        )
+        return self.tg.send_message(chat_id, text)
+
+    # -- callbacks ---------------------------------------------------------
+    def _handle_callback(self, query):
+        self.tg.answer_callback(query["id"])
+        chat_id = query["message"]["chat"]["id"]
+        telegram_id = (query.get("from") or {}).get("id")
+        data = query.get("data") or ""
+        if telegram_id is None:
+            return
+        state = self._state(telegram_id)
+        if state is None:
+            return self.tg.send_message(chat_id, REFUSAL_TEXT)
+        user, links = state
+        user_id = user["id"]
+
+        if data == "menu":
+            return self._send_menu(chat_id)
+        if data == "sub":
+            return self.tg.send_message(
+                chat_id,
+                "🔗 لینک اشتراک تو (فقط برای خودت):\n"
+                + self.subscription_url(links["subscription"]),
+            )
+        if data == "invite":
+            return self.tg.send_message(
+                chat_id,
+                "💌 لینک دعوت تو — پخشش آزاد و نامحدود است:\n"
+                + self.invite_link(links["invite"]),
+            )
+        if data == "reset_sub":
+            return self.tg.send_message(
+                chat_id, ASK_RESET_SUB_TEXT,
+                confirm_keyboard("reset_sub"),
+            )
+        if data == "reset_invite":
+            return self.tg.send_message(
+                chat_id, ASK_RESET_INVITE_TEXT,
+                confirm_keyboard("reset_invite"),
+            )
+        if data == "reset_sub_yes":
+            return self._do_reset(
+                chat_id, self.core.reset_subscription, user_id, "sub"
+            )
+        if data == "reset_invite_yes":
+            return self._do_reset(
+                chat_id, self.core.reset_invite, user_id, "invite"
+            )
+        return self._send_menu(chat_id)
+
+    def _do_reset(self, chat_id, reset_fn, user_id, kind):
+        code, obj = reset_fn(user_id)
+        if code == 429:
+            return self.tg.send_message(
+                chat_id, cooldown_text(obj.get("retry_after_seconds", 0))
+            )
+        if code != 200:
+            return self.tg.send_message(
+                chat_id, "ریست ناموفق بود؛ کمی بعد دوباره تلاش کن."
+            )
+        if kind == "sub":
+            text = (
+                "✅ لینک اشتراک تازه‌ات آماده است:\n"
+                + self.subscription_url(obj["subscription"])
+                + "\nلینک قبلی همین حالا مرد."
+            )
+        else:
+            text = (
+                "✅ لینک دعوت تازه‌ات آماده است:\n"
+                + self.invite_link(obj["invite"])
+                + "\nلینک قبلی مرد؛ درختت سر جایش است."
+            )
+        self.tg.send_message(chat_id, text)
+        return self._send_menu(chat_id)
+
+
+# ---------------------------------------------------------------------
+# Entry point: long polling. No webhook — the bot reaches out, so it
+# works from behind the droplet's firewall with zero inbound ports.
+# ---------------------------------------------------------------------
+
+
+def log(msg):
+    """INFO-level log line (stdout; the deployment redirects it to the
+    bot's log file). Every /start is logged with the sender's
+    telegram_id — that is how the owner learns his own ID for
+    J4M_BOT_ADMIN_IDS, straight from the log, no third-party ID bot."""
+    print(f"[j4m-bot] {msg}", flush=True)
+
+
+def main():
+    token = os.environ.get("J4M_BOT_TOKEN", "").strip()
+    if not token:
+        # Staged state, not an error: the deployment is wired and
+        # waiting for the owner to fill the token into bot.env.
+        log(
+            "J4M_BOT_TOKEN is empty — waiting for token. "
+            "Fill J4M_BOT_TOKEN in bot.env (with vi) and start again; "
+            "bot not started."
+        )
+        return 0
+    core_url = os.environ.get("J4M_CORE_URL", "").strip()
+    core_token = os.environ.get("J4M_CORE_TOKEN", "").strip()
+    if not core_url or not core_token:
+        log(
+            "J4M_CORE_URL / J4M_CORE_TOKEN missing — the bot has no "
+            "door to the core. Refusing to start."
+        )
+        return 1
+    admin_ids = [
+        int(a)
+        for a in os.environ.get("J4M_BOT_ADMIN_IDS", "").split(",")
+        if a.strip().isdigit()
+    ]
+    bot = Bot(
+        core=CoreClient(core_url, core_token),
+        transport=TelegramTransport(token),
+        username=os.environ.get("J4M_BOT_USERNAME", ""),
+        admin_ids=admin_ids,
+        sub_base=os.environ.get("J4M_PUBLIC_SUB_BASE", ""),
+    )
+    log("J4M bot is up; long-polling Telegram.")
+    offset = 0
+    while True:
+        try:
+            updates = bot.tg.get_updates(offset, timeout=30)
+        except Exception as exc:  # network blip: wait and keep polling
+            log(f"getUpdates failed ({exc}); retrying in 5s")
+            time.sleep(5)
+            continue
+        for update in updates:
+            offset = update["update_id"] + 1
+            try:
+                bot.handle_update(update)
+            except Exception as exc:  # one bad update must not kill us
+                log(f"update {update.get('update_id')} failed: {exc}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

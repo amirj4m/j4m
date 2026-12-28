@@ -25,6 +25,7 @@ REPO_ROOT = os.path.dirname(
 )
 CORE_PY = os.path.join(REPO_ROOT, "core", "j4m_core.py")
 TEST_TOKEN = "throwaway-test-token"  # test-only value, never a real secret
+BOT_TOKEN = "throwaway-bot-token"  # the bot's own credential, stage 5
 # Deployment placeholders for the subscription tests: a documentation
 # hostname and a format-shaped public value. Never live values.
 EDGE_HOST = "edge1.example.invalid"
@@ -56,6 +57,7 @@ class CoreTest(unittest.TestCase):
         env = dict(
             os.environ,
             J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
             J4M_CORE_DB=cls.db_path,
             J4M_CORE_PORT=str(cls.port),
             J4M_EDGE_HOST=EDGE_HOST,
@@ -109,6 +111,18 @@ class CoreTest(unittest.TestCase):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Authorization", f"Bearer {TEST_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def call_as(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {token}")
         if data:
             req.add_header("Content-Type", "application/json")
         try:
@@ -464,6 +478,83 @@ class CoreTest(unittest.TestCase):
         )
         self.assertEqual(code, 400)
         self.assertIn("error", obj)
+
+    # -- stage 5: Telegram binding ---------------------------------------
+
+    def test_telegram_register_binds_child_of_invite_owner(self):
+        root = self.make_root("Root TG1")
+        tid = 910001
+        code, obj = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": tid,
+                "display_name": "TG Child 1",
+            },
+        )
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["user"]["parent_id"], root["user"]["id"])
+        self.assertEqual(obj["user"]["telegram_id"], tid)
+        self.assertTrue(obj["links"]["subscription"])
+        self.assertTrue(obj["links"]["invite"])
+
+        # State by telegram id returns the same user and live links.
+        code, state = self.call("GET", f"/telegram/users/{tid}")
+        self.assertEqual(code, 200, state)
+        self.assertEqual(state["user"]["id"], obj["user"]["id"])
+        self.assertEqual(state["links"], obj["links"])
+
+        code, events = self.call("GET", "/events")
+        kinds = [e["kind"] for e in events["events"]]
+        self.assertIn("telegram_registered", kinds)
+
+    def test_telegram_register_second_bind_conflicts(self):
+        root = self.make_root("Root TG2")
+        tid = 910002
+        body = {
+            "invite_token": root["links"]["invite"],
+            "telegram_id": tid,
+            "display_name": "TG Child 2",
+        }
+        code, first = self.call("POST", "/telegram/register", body)
+        self.assertEqual(code, 201, first)
+        # Same Telegram account, another live invite: still a conflict,
+        # and no second user is minted for the same account.
+        other = self.make_root("Root TG2b")
+        body2 = dict(body, invite_token=other["links"]["invite"])
+        code, obj = self.call("POST", "/telegram/register", body2)
+        self.assertEqual(code, 409, obj)
+        self.assertEqual(obj["user_id"], first["user"]["id"])
+        code, state = self.call("GET", f"/telegram/users/{tid}")
+        self.assertEqual(state["user"]["id"], first["user"]["id"])
+
+    def test_telegram_register_bad_invite_fails(self):
+        code, obj = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": "0" * 32,
+                "telegram_id": 910003,
+                "display_name": "Nobody",
+            },
+        )
+        self.assertEqual(code, 400)
+        code, _ = self.call("GET", "/telegram/users/910003")
+        self.assertEqual(code, 404)
+
+    def test_telegram_state_unknown_is_404(self):
+        code, obj = self.call("GET", "/telegram/users/987654321")
+        self.assertEqual(code, 404)
+        self.assertIn("error", obj)
+
+    def test_bot_token_authenticates_and_garbage_does_not(self):
+        # The bot's own credential works on the internal API...
+        code, obj = self.call_as(BOT_TOKEN, "GET", "/events")
+        self.assertEqual(code, 200, obj)
+        # ...and a wrong credential is still rejected.
+        code, obj = self.call_as("not-a-real-token", "GET", "/events")
+        self.assertEqual(code, 401)
 
     def test_unauthorized_is_rejected(self):
         req = urllib.request.Request(self.base + "/events", method="GET")

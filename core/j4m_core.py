@@ -12,10 +12,24 @@ Standard library only, so it runs anywhere Python 3 does.
 
 Environment:
     J4M_CORE_TOKEN   bearer token for the internal API (required)
+    J4M_CORE_BOT_TOKEN  optional second bearer token, issued to the
+                     Telegram bot so it holds a credential of its own
+                     (revocable without touching the main token)
     J4M_CORE_DB      SQLite path (default: j4m-core.db)
     J4M_CORE_HOST    bind host (default: 127.0.0.1)
     J4M_CORE_PORT    bind port (default: 8787)
     J4M_RESET_COOLDOWN_SECONDS  reset cooldown override (default: 3600)
+
+Telegram-facing routes (stage 5; used only by the bot):
+
+    POST /telegram/register  {"invite_token", "telegram_id",
+                            "display_name"} — register via a live
+                            invite exactly like /register, and bind
+                            the Telegram account to the new user.
+                            One Telegram account binds to exactly one
+                            user: a second bind attempt is a 409.
+    GET  /telegram/users/{telegram_id} — the bound user's full state
+                            (user row + both live links), or 404.
 
 Deployment values (what a rendered config points at — supplied by the
 operator, never committed; the defaults below are documentation
@@ -84,6 +98,7 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     parent_id INTEGER REFERENCES users(id),
     display_name TEXT NOT NULL,
+    telegram_id INTEGER,
     status TEXT NOT NULL DEFAULT 'active',
     created_at REAL NOT NULL
 );
@@ -160,6 +175,7 @@ class Core:
         self.db.row_factory = sqlite3.Row
         with self.lock:
             self.db.executescript(SCHEMA)
+            self._migrate()
             self.db.commit()
         # Deployment values for rendered configs, from the environment.
         # The defaults are documentation placeholders, never live values.
@@ -197,6 +213,29 @@ class Core:
             ),
         }
 
+    def _migrate(self):
+        """Bring an older database up to the current schema.
+
+        Stage 5 added users.telegram_id. Databases written by earlier
+        stages lack the column, so add it when missing. The binding
+        must be unique (one Telegram account = one user); SQLite
+        cannot add a UNIQUE column after the fact, so enforce it with
+        a unique index — which still allows any number of NULLs
+        (users with no Telegram binding).
+        """
+        cols = [
+            r["name"]
+            for r in self.db.execute("PRAGMA table_info(users)")
+        ]
+        if "telegram_id" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN telegram_id INTEGER"
+            )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id"
+            " ON users(telegram_id)"
+        )
+
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
         self.db.execute(
@@ -219,11 +258,11 @@ class Core:
         )
         return {"subscription": sub, "invite": inv}
 
-    def _create_user(self, parent_id, display_name):
+    def _create_user(self, parent_id, display_name, telegram_id=None):
         cur = self.db.execute(
-            "INSERT INTO users (parent_id, display_name, status, created_at)"
-            " VALUES (?, ?, 'active', ?)",
-            (parent_id, display_name, now()),
+            "INSERT INTO users (parent_id, display_name, telegram_id,"
+            " status, created_at) VALUES (?, ?, ?, 'active', ?)",
+            (parent_id, display_name, telegram_id, now()),
         )
         user_id = cur.lastrowid
         self._mint_credentials(user_id)
@@ -308,6 +347,68 @@ class Core:
             )
             self.db.commit()
             return 201, {"user": user, "links": links}
+
+    # -- Telegram binding (stage 5: the bot is the issuance surface) ---
+    def _user_by_telegram(self, telegram_id):
+        row = self.db.execute(
+            "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def telegram_register(self, invite_token, telegram_id, display_name):
+        """Register via a live invite and bind a Telegram account.
+
+        Same tree law as /register (the new user is the invite owner's
+        child), plus the binding: one Telegram account maps to exactly
+        one user, so an account that is already bound gets a 409 and
+        no second user is minted.
+        """
+        with self.lock:
+            existing = self._user_by_telegram(telegram_id)
+            if existing is not None:
+                return 409, {
+                    "error": "telegram account already bound",
+                    "user_id": existing["id"],
+                }
+            row = self.db.execute(
+                "SELECT * FROM invites WHERE token = ? AND status = 'live'",
+                (invite_token,),
+            ).fetchone()
+            if row is None:
+                return 400, {"error": "invalid or revoked invite"}
+            parent_id = row["owner_id"]
+            user, links = self._create_user(
+                parent_id, display_name, telegram_id=telegram_id
+            )
+            self._event(
+                "telegram_registered",
+                {
+                    "user_id": user["id"],
+                    "parent_id": parent_id,
+                    "telegram_id": telegram_id,
+                },
+            )
+            self.db.commit()
+            return 201, {"user": user, "links": links}
+
+    def telegram_state(self, telegram_id):
+        """Full state for the user bound to a Telegram account:
+        the user row plus both live links. 404 when unbound."""
+        with self.lock:
+            user = self._user_by_telegram(telegram_id)
+            if user is None:
+                return 404, {"error": "telegram account not bound"}
+            return 200, {
+                "user": user,
+                "links": {
+                    "subscription": self._live_token(
+                        "subscriptions", "user_id", user["id"]
+                    ),
+                    "invite": self._live_token(
+                        "invites", "owner_id", user["id"]
+                    ),
+                },
+            }
 
     def get_user(self, user_id):
         with self.lock:
@@ -516,7 +617,11 @@ class Core:
             }
 
 
-def make_handler(core, api_token):
+def make_handler(core, api_tokens):
+    if isinstance(api_tokens, str):
+        api_tokens = {api_tokens}
+    bearer_values = {f"Bearer {t}" for t in api_tokens if t}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -540,7 +645,7 @@ def make_handler(core, api_token):
             self.wfile.write(body)
 
         def _authed(self):
-            return self.headers.get("Authorization") == f"Bearer {api_token}"
+            return self.headers.get("Authorization") in bearer_values
 
         def _body(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -575,6 +680,14 @@ def make_handler(core, api_token):
             if parts == ["edges"]:
                 code, obj = core.list_edges()
                 return self._send(code, obj)
+            if (
+                len(parts) == 3
+                and parts[0] == "telegram"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+            ):
+                code, obj = core.telegram_state(int(parts[2]))
+                return self._send(code, obj)
             if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
                 code, obj = core.get_user(int(parts[1]))
                 return self._send(code, obj)
@@ -608,6 +721,25 @@ def make_handler(core, api_token):
                         400, {"error": "invite_token and display_name required"}
                     )
                 code, obj = core.register(token, name)
+                return self._send(code, obj)
+            if self.path == "/telegram/register":
+                token = body.get("invite_token")
+                telegram_id = body.get("telegram_id")
+                name = body.get("display_name")
+                if (
+                    not token
+                    or not name
+                    or not isinstance(telegram_id, int)
+                    or isinstance(telegram_id, bool)
+                ):
+                    return self._send(
+                        400,
+                        {
+                            "error": "invite_token, telegram_id and"
+                            " display_name required"
+                        },
+                    )
+                code, obj = core.telegram_register(token, telegram_id, name)
                 return self._send(code, obj)
             if self.path == "/admin/nodes":
                 name = body.get("name")
@@ -653,11 +785,17 @@ def main():
     api_token = os.environ.get("J4M_CORE_TOKEN")
     if not api_token:
         raise SystemExit("J4M_CORE_TOKEN is not set; refusing to start")
+    # The bot (stage 5) holds a credential of its own, so it can be
+    # revoked without rotating the token the node agents use.
+    api_tokens = {api_token}
+    bot_token = os.environ.get("J4M_CORE_BOT_TOKEN")
+    if bot_token:
+        api_tokens.add(bot_token)
     db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))
     core = Core(db_path)
-    server = ThreadingHTTPServer((host, port), make_handler(core, api_token))
+    server = ThreadingHTTPServer((host, port), make_handler(core, api_tokens))
     print(f"J4M core listening on {host}:{port} (db: {db_path})")
     server.serve_forever()
 
