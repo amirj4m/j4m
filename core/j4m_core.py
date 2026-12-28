@@ -30,6 +30,19 @@ placeholders, not live values):
     J4M_REALITY_PUBLIC_KEY   REALITY public key of the segment
     J4M_REALITY_SHORT_ID     REALITY short id of the segment
     J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.example.com)
+    J4M_NODE_VLESS_PORT      port the node's engine actually listens on
+    J4M_NODE_HYSTERIA2_PORT  for VLESS (stage 4: the edge listens on the
+    J4M_NODE_TUIC_PORT       J4M_EDGE_* ports and forwards to these).
+                             Each defaults to its J4M_EDGE_* counterpart,
+                             which preserves the stage-3 topology where
+                             the node itself was the public face.
+
+Inventory routes (stage 4; the panel reads these in stage 7):
+
+    POST /admin/nodes       {"name": "..."} — register a node row
+    POST /admin/edges       {"node_id": 1, "address": "..."} — register
+                            an edge row in front of that node
+    GET  /nodes, GET /edges the inventory lists
 
 Node-facing routes (used by node_agent, stage 3):
 
@@ -166,6 +179,23 @@ class Core:
                 "J4M_REALITY_SERVER_NAME", "www.example.com"
             ),
         )
+        # Where the node's engine actually listens. Clients never see
+        # these ports: since stage 4 the edge listens on the J4M_EDGE_*
+        # ports and forwards here. Default = the edge ports (stage-3
+        # topology, node as its own public face).
+        self.node_listen = {
+            "vless_port": int(
+                env.get("J4M_NODE_VLESS_PORT", str(self.edge.vless_port))
+            ),
+            "hysteria2_port": int(
+                env.get(
+                    "J4M_NODE_HYSTERIA2_PORT", str(self.edge.hysteria2_port)
+                )
+            ),
+            "tuic_port": int(
+                env.get("J4M_NODE_TUIC_PORT", str(self.edge.tuic_port))
+            ),
+        }
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -399,12 +429,68 @@ class Core:
                     "tuic_port": self.edge.tuic_port,
                     "tls_server_name": self.edge.tls_name(),
                 },
+                # The ports the engine binds. Since stage 4 these are
+                # the node's own doors, reachable only from its edges;
+                # the "edge" block above is what clients connect to.
+                "listen": dict(self.node_listen),
                 "reality": {
                     "server_name": self.reality.server_name,
                     "short_id": self.reality.short_id,
                 },
                 "users": [dict(r) for r in rows],
             }
+
+    # -- inventory: nodes and edges ------------------------------------
+    def create_node(self, name, segment_id=None):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO nodes (name, segment_id, status)"
+                " VALUES (?, ?, 'active')",
+                (name, segment_id),
+            )
+            node_id = cur.lastrowid
+            self._event("node_registered", {"node_id": node_id, "name": name})
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            return 201, {"node": dict(row)}
+
+    def register_edge(self, node_id, address):
+        with self.lock:
+            node = self.db.execute(
+                "SELECT id FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if node is None:
+                return 400, {"error": "no such node"}
+            cur = self.db.execute(
+                "INSERT INTO edges (node_id, address, status)"
+                " VALUES (?, ?, 'active')",
+                (node_id, address),
+            )
+            edge_id = cur.lastrowid
+            self._event(
+                "edge_registered", {"edge_id": edge_id, "node_id": node_id}
+            )
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return 201, {"edge": dict(row)}
+
+    def list_nodes(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM nodes ORDER BY id"
+            ).fetchall()
+            return 200, {"nodes": [dict(r) for r in rows]}
+
+    def list_edges(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM edges ORDER BY id"
+            ).fetchall()
+            return 200, {"edges": [dict(r) for r in rows]}
 
     def node_heartbeat(self, node_name):
         with self.lock:
@@ -483,6 +569,12 @@ def make_handler(core, api_token):
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config()
                 return self._send(code, obj)
+            if parts == ["nodes"]:
+                code, obj = core.list_nodes()
+                return self._send(code, obj)
+            if parts == ["edges"]:
+                code, obj = core.list_edges()
+                return self._send(code, obj)
             if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
                 code, obj = core.get_user(int(parts[1]))
                 return self._send(code, obj)
@@ -516,6 +608,26 @@ def make_handler(core, api_token):
                         400, {"error": "invite_token and display_name required"}
                     )
                 code, obj = core.register(token, name)
+                return self._send(code, obj)
+            if self.path == "/admin/nodes":
+                name = body.get("name")
+                if not name:
+                    return self._send(400, {"error": "name required"})
+                segment_id = body.get("segment_id")
+                if segment_id is not None and not isinstance(segment_id, int):
+                    return self._send(
+                        400, {"error": "segment_id must be an integer"}
+                    )
+                code, obj = core.create_node(name, segment_id)
+                return self._send(code, obj)
+            if self.path == "/admin/edges":
+                node_id = body.get("node_id")
+                address = body.get("address")
+                if not isinstance(node_id, int) or not address:
+                    return self._send(
+                        400, {"error": "node_id and address required"}
+                    )
+                code, obj = core.register_edge(node_id, address)
                 return self._send(code, obj)
             if self.path == "/nodes/heartbeat":
                 name = body.get("node")

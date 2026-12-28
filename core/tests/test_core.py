@@ -31,6 +31,11 @@ EDGE_HOST = "edge1.example.invalid"
 REALITY_PBK = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 REALITY_SID = "0123456789abcdef"
 REALITY_SNI = "www.example.com"
+# Stage 4 split: clients connect to the EDGE ports; the node's engine
+# listens on the NODE ports behind the edge. They are deliberately
+# different here so a leak of node ports into a link fails loudly.
+EDGE_PORTS = {"vless": 11443, "hysteria2": 11443, "tuic": 11843}
+NODE_PORTS = {"vless": 10443, "hysteria2": 10443, "tuic": 10843}
 
 
 def free_port():
@@ -54,6 +59,12 @@ class CoreTest(unittest.TestCase):
             J4M_CORE_DB=cls.db_path,
             J4M_CORE_PORT=str(cls.port),
             J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
             J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
             J4M_REALITY_SHORT_ID=REALITY_SID,
             J4M_REALITY_SERVER_NAME=REALITY_SNI,
@@ -299,6 +310,12 @@ class CoreTest(unittest.TestCase):
             by_scheme[parts.scheme] = parts
             self.assertEqual(parts.hostname, EDGE_HOST)
 
+        # Every link points at the EDGE endpoint — and only there:
+        # the node's own listen ports appear in no link, ever.
+        for scheme, parts in by_scheme.items():
+            self.assertEqual(parts.port, EDGE_PORTS[scheme], scheme)
+            self.assertNotEqual(parts.port, NODE_PORTS[scheme], scheme)
+
         vless = by_scheme["vless"]
         self.assertEqual(unquote(vless.username), creds["vless_uuid"])
         q = {k: v[0] for k, v in parse_qs(vless.query).items()}
@@ -379,6 +396,14 @@ class CoreTest(unittest.TestCase):
         # Deployment values match what subscription links are made from,
         # and the REALITY private key is never served to anyone.
         self.assertEqual(cfg["edge"]["host"], EDGE_HOST)
+        self.assertEqual(cfg["edge"]["vless_port"], EDGE_PORTS["vless"])
+        self.assertEqual(cfg["edge"]["tuic_port"], EDGE_PORTS["tuic"])
+        # The engine binds the listen ports, not the edge ports.
+        self.assertEqual(cfg["listen"]["vless_port"], NODE_PORTS["vless"])
+        self.assertEqual(
+            cfg["listen"]["hysteria2_port"], NODE_PORTS["hysteria2"]
+        )
+        self.assertEqual(cfg["listen"]["tuic_port"], NODE_PORTS["tuic"])
         self.assertEqual(cfg["reality"]["server_name"], REALITY_SNI)
         self.assertEqual(cfg["reality"]["short_id"], REALITY_SID)
         self.assertNotIn("private", json.dumps(cfg).lower())
@@ -397,6 +422,48 @@ class CoreTest(unittest.TestCase):
             and e["payload"].get("node") == "test-node-1"
         ]
         self.assertTrue(beats)
+
+    # -- stage 4: node/edge inventory -----------------------------------
+
+    def test_register_node_and_edge_inventory(self):
+        code, obj = self.call(
+            "POST", "/admin/nodes", {"name": "node-inventory"}
+        )
+        self.assertEqual(code, 201, obj)
+        node_id = obj["node"]["id"]
+
+        code, obj = self.call(
+            "POST",
+            "/admin/edges",
+            {"node_id": node_id, "address": EDGE_HOST},
+        )
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["edge"]["node_id"], node_id)
+        self.assertEqual(obj["edge"]["address"], EDGE_HOST)
+        self.assertEqual(obj["edge"]["status"], "active")
+
+        code, obj = self.call("GET", "/edges")
+        self.assertEqual(code, 200)
+        mine = [e for e in obj["edges"] if e["node_id"] == node_id]
+        self.assertEqual(len(mine), 1)
+
+        code, obj = self.call("GET", "/nodes")
+        self.assertEqual(code, 200)
+        self.assertIn(node_id, [n["id"] for n in obj["nodes"]])
+
+        code, obj = self.call("GET", "/events")
+        kinds = [e["kind"] for e in obj["events"]]
+        self.assertIn("node_registered", kinds)
+        self.assertIn("edge_registered", kinds)
+
+    def test_register_edge_for_unknown_node_fails(self):
+        code, obj = self.call(
+            "POST",
+            "/admin/edges",
+            {"node_id": 999999, "address": EDGE_HOST},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("error", obj)
 
     def test_unauthorized_is_rejected(self):
         req = urllib.request.Request(self.base + "/events", method="GET")

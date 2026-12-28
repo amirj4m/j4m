@@ -78,8 +78,15 @@ def core_request(method, path, body=None):
 
 
 def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
-    """Core node-config + node-local secrets -> sing-box server config."""
-    edge = node_cfg["edge"]
+    """Core node-config + node-local secrets -> sing-box server config.
+
+    The engine binds the core's "listen" ports — the node's own doors.
+    Since stage 4 those are NOT the ports in user configs: clients
+    connect to the edge (the core's "edge" values), and the edge
+    forwards to these. Older cores without a "listen" block fall back
+    to the edge ports (the stage-3 topology).
+    """
+    listen = node_cfg.get("listen") or node_cfg["edge"]
     reality = node_cfg["reality"]
     users = node_cfg["users"]
     tls_udp = {
@@ -95,7 +102,7 @@ def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "type": "vless",
                 "tag": "vless-in",
                 "listen": "::",
-                "listen_port": edge["vless_port"],
+                "listen_port": listen["vless_port"],
                 "users": [
                     {"uuid": u["vless_uuid"], "flow": "xtls-rprx-vision"}
                     for u in users
@@ -118,7 +125,7 @@ def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "type": "hysteria2",
                 "tag": "hy2-in",
                 "listen": "::",
-                "listen_port": edge["hysteria2_port"],
+                "listen_port": listen["hysteria2_port"],
                 "users": [{"password": u["hysteria2_password"]} for u in users],
                 "tls": tls_udp,
             },
@@ -126,7 +133,7 @@ def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "type": "tuic",
                 "tag": "tuic-in",
                 "listen": "::",
-                "listen_port": edge["tuic_port"],
+                "listen_port": listen["tuic_port"],
                 "users": [
                     {"uuid": u["tuic_uuid"], "password": u["tuic_password"]}
                     for u in users
