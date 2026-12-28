@@ -16,15 +16,40 @@ Environment:
     J4M_CORE_HOST    bind host (default: 127.0.0.1)
     J4M_CORE_PORT    bind port (default: 8787)
     J4M_RESET_COOLDOWN_SECONDS  reset cooldown override (default: 3600)
+
+Deployment values (what a rendered config points at — supplied by the
+operator, never committed; the defaults below are documentation
+placeholders, not live values):
+
+    J4M_EDGE_HOST            edge hostname clients connect to
+    J4M_EDGE_VLESS_PORT      (default: 443)
+    J4M_EDGE_HYSTERIA2_PORT  (default: 443)
+    J4M_EDGE_TUIC_PORT       (default: 8443)
+    J4M_EDGE_TLS_SERVER_NAME TLS name of the UDP legs (default: edge host)
+    J4M_EDGE_ALLOW_INSECURE  "1" while the edge serves a self-signed cert
+    J4M_REALITY_PUBLIC_KEY   REALITY public key of the segment
+    J4M_REALITY_SHORT_ID     REALITY short id of the segment
+    J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.example.com)
 """
 
+import base64
 import json
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+from renderers.model import EdgeEndpoint, RealityParams, UserAccess
+from renderers.singbox_links import render_bundle
+
+SUBSCRIPTION_LABEL = "J4M"
 
 RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
 
@@ -80,6 +105,14 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS credentials (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id),
+    vless_uuid TEXT NOT NULL,
+    hysteria2_password TEXT NOT NULL,
+    tuic_uuid TEXT NOT NULL,
+    tuic_password TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -102,6 +135,24 @@ class Core:
         with self.lock:
             self.db.executescript(SCHEMA)
             self.db.commit()
+        # Deployment values for rendered configs, from the environment.
+        # The defaults are documentation placeholders, never live values.
+        env = os.environ
+        self.edge = EdgeEndpoint(
+            host=env.get("J4M_EDGE_HOST", "edge1.example.invalid"),
+            vless_port=int(env.get("J4M_EDGE_VLESS_PORT", "443")),
+            hysteria2_port=int(env.get("J4M_EDGE_HYSTERIA2_PORT", "443")),
+            tuic_port=int(env.get("J4M_EDGE_TUIC_PORT", "8443")),
+            tls_server_name=env.get("J4M_EDGE_TLS_SERVER_NAME", ""),
+            allow_insecure=env.get("J4M_EDGE_ALLOW_INSECURE", "0") == "1",
+        )
+        self.reality = RealityParams(
+            public_key=env.get("J4M_REALITY_PUBLIC_KEY", ""),
+            short_id=env.get("J4M_REALITY_SHORT_ID", ""),
+            server_name=env.get(
+                "J4M_REALITY_SERVER_NAME", "www.example.com"
+            ),
+        )
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -132,8 +183,40 @@ class Core:
             (parent_id, display_name, now()),
         )
         user_id = cur.lastrowid
+        self._mint_credentials(user_id)
         links = self._mint_links(user_id)
         return self._user_dict(user_id), links
+
+    def _mint_credentials(self, user_id):
+        """Per-protocol credentials, generated once at user creation and
+        never rotated by a link reset — a reset changes the door (the
+        subscription token), not who the user is to the engines."""
+        self.db.execute(
+            "INSERT INTO credentials (user_id, vless_uuid,"
+            " hysteria2_password, tuic_uuid, tuic_password, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                str(uuid.uuid4()),
+                secrets.token_urlsafe(18),
+                str(uuid.uuid4()),
+                secrets.token_urlsafe(18),
+                now(),
+            ),
+        )
+
+    def _credentials(self, user_id):
+        row = self.db.execute(
+            "SELECT * FROM credentials WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            # A user from a pre-stage-2 database: mint on first use.
+            self._mint_credentials(user_id)
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM credentials WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return dict(row)
 
     def _user_dict(self, user_id):
         row = self.db.execute(
@@ -203,6 +286,38 @@ class Core:
                     "invite": self._live_token("invites", "owner_id", user_id),
                 },
             }
+
+    def get_subscription(self, token):
+        """Serve one user's config bundle for a live subscription token.
+
+        Returns (200, base64_text) or (404, None). The token itself is
+        the credential (that is how subscription links work in every
+        client app), so this is the one route without bearer auth.
+        A revoked or unknown token serves nothing.
+        """
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM subscriptions"
+                " WHERE token = ? AND status = 'live'",
+                (token,),
+            ).fetchone()
+            if row is None:
+                return 404, None
+            user = self._user_dict(row["user_id"])
+            if user is None or user["status"] != "active":
+                return 404, None
+            creds = self._credentials(row["user_id"])
+            access = UserAccess(
+                label=SUBSCRIPTION_LABEL,
+                vless_uuid=creds["vless_uuid"],
+                hysteria2_password=creds["hysteria2_password"],
+                tuic_uuid=creds["tuic_uuid"],
+                tuic_password=creds["tuic_password"],
+                edge=self.edge,
+                reality=self.reality,
+            )
+            bundle = render_bundle(access)
+            return 200, base64.b64encode(bundle.encode()).decode()
 
     def _reset(self, user_id, table, column, kind):
         with self.lock:
@@ -280,6 +395,14 @@ def make_handler(core, api_token):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_text(self, code, text):
+            body = text.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def _authed(self):
             return self.headers.get("Authorization") == f"Bearer {api_token}"
 
@@ -295,9 +418,15 @@ def make_handler(core, api_token):
         def do_GET(self):
             if self.path == "/health":
                 return self._send(200, {"ok": True})
+            parts = [p for p in self.path.split("/") if p]
+            if len(parts) == 2 and parts[0] == "sub":
+                # Subscription fetch: the token is the credential.
+                code, payload = core.get_subscription(parts[1])
+                if code == 200:
+                    return self._send_text(200, payload)
+                return self._send(404, {"error": "not found"})
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
-            parts = [p for p in self.path.split("/") if p]
             if parts == ["events"]:
                 code, obj = core.list_events()
                 return self._send(code, obj)

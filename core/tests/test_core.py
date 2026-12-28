@@ -6,6 +6,7 @@ database, then drives it over HTTP exactly like the bot/panel will.
 Standard library only:  python3 -m unittest core.tests.test_core -v
 """
 
+import base64
 import json
 import os
 import socket
@@ -17,12 +18,19 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from urllib.parse import parse_qs, unquote, urlparse
 
 REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
 CORE_PY = os.path.join(REPO_ROOT, "core", "j4m_core.py")
 TEST_TOKEN = "throwaway-test-token"  # test-only value, never a real secret
+# Deployment placeholders for the subscription tests: a documentation
+# hostname and a format-shaped public value. Never live values.
+EDGE_HOST = "edge1.example.invalid"
+REALITY_PBK = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+REALITY_SID = "0123456789abcdef"
+REALITY_SNI = "www.example.com"
 
 
 def free_port():
@@ -45,6 +53,10 @@ class CoreTest(unittest.TestCase):
             J4M_CORE_TOKEN=TEST_TOKEN,
             J4M_CORE_DB=cls.db_path,
             J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
         )
         cls.proc = subprocess.Popen(
             [sys.executable, CORE_PY],
@@ -98,6 +110,28 @@ class CoreTest(unittest.TestCase):
         code, obj = self.call("POST", "/admin/roots", {"display_name": name})
         self.assertEqual(code, 201, obj)
         return obj
+
+    def fetch_sub(self, token):
+        """GET /sub/{token} with no bearer header — the token itself is
+        the credential, exactly like a client app fetches it."""
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def credentials_of(self, user_id):
+        db = sqlite3.connect(self.db_path)
+        db.row_factory = sqlite3.Row
+        row = db.execute(
+            "SELECT * FROM credentials WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        db.close()
+        return dict(row) if row else None
+
+    def decode_bundle(self, text):
+        return base64.b64decode(text).decode().split("\n")
 
     # -- the tests -----------------------------------------------------
 
@@ -235,6 +269,86 @@ class CoreTest(unittest.TestCase):
         db.close()
         self.assertEqual(count, len(obj["events"]))
         self.assertGreaterEqual(count, 4)
+
+    # -- stage 2: credentials and subscription serving -----------------
+
+    def test_credentials_minted_at_creation_and_unique_per_user(self):
+        a = self.make_root("Root G")
+        b = self.make_root("Root H")
+        ca = self.credentials_of(a["user"]["id"])
+        cb = self.credentials_of(b["user"]["id"])
+        self.assertIsNotNone(ca)
+        self.assertIsNotNone(cb)
+        self.assertNotEqual(ca["vless_uuid"], cb["vless_uuid"])
+        self.assertNotEqual(ca["tuic_uuid"], cb["tuic_uuid"])
+        self.assertNotEqual(
+            ca["hysteria2_password"], cb["hysteria2_password"]
+        )
+
+    def test_subscription_serves_three_consistent_links(self):
+        root = self.make_root("Root I")
+        user_id = root["user"]["id"]
+        creds = self.credentials_of(user_id)
+        code, text = self.fetch_sub(root["links"]["subscription"])
+        self.assertEqual(code, 200)
+        links = self.decode_bundle(text)
+        self.assertEqual(len(links), 3)
+        by_scheme = {}
+        for link in links:
+            parts = urlparse(link)
+            by_scheme[parts.scheme] = parts
+            self.assertEqual(parts.hostname, EDGE_HOST)
+
+        vless = by_scheme["vless"]
+        self.assertEqual(unquote(vless.username), creds["vless_uuid"])
+        q = {k: v[0] for k, v in parse_qs(vless.query).items()}
+        self.assertEqual(q["security"], "reality")
+        self.assertEqual(q["pbk"], REALITY_PBK)
+        self.assertEqual(q["sid"], REALITY_SID)
+        self.assertEqual(q["sni"], REALITY_SNI)
+        self.assertEqual(q["flow"], "xtls-rprx-vision")
+
+        hy2 = by_scheme["hysteria2"]
+        self.assertEqual(
+            unquote(hy2.username), creds["hysteria2_password"]
+        )
+
+        tuic = by_scheme["tuic"]
+        self.assertEqual(unquote(tuic.username), creds["tuic_uuid"])
+        self.assertEqual(unquote(tuic.password), creds["tuic_password"])
+
+    def test_subscription_unknown_token_serves_nothing(self):
+        code, _ = self.fetch_sub("f" * 32)
+        self.assertEqual(code, 404)
+
+    def test_subscription_reset_old_404s_new_serves_same_identity(self):
+        root = self.make_root("Root J")
+        user_id = root["user"]["id"]
+        old_token = root["links"]["subscription"]
+        creds_before = self.credentials_of(user_id)
+
+        code, reset = self.call(
+            "POST", "/subscriptions/reset", {"user_id": user_id}
+        )
+        self.assertEqual(code, 200, reset)
+        new_token = reset["subscription"]
+        self.assertNotEqual(new_token, old_token)
+
+        code, _ = self.fetch_sub(old_token)
+        self.assertEqual(code, 404)
+
+        code, text = self.fetch_sub(new_token)
+        self.assertEqual(code, 200)
+        links = self.decode_bundle(text)
+        vless = urlparse(links[0])
+        # The door changed; the user's engine identity did not.
+        self.assertEqual(
+            unquote(vless.username), creds_before["vless_uuid"]
+        )
+        self.assertEqual(
+            self.credentials_of(user_id)["vless_uuid"],
+            creds_before["vless_uuid"],
+        )
 
     def test_unauthorized_is_rejected(self):
         req = urllib.request.Request(self.base + "/events", method="GET")
