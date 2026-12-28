@@ -31,6 +31,37 @@ Telegram-facing routes (stage 5; used only by the bot):
     GET  /telegram/users/{telegram_id} — the bound user's full state
                             (user row + both live links), or 404.
 
+Two zones (stage 6.5; design §۴.۱۳ — the owner's decision of
+28 Dec 2026): every user carries a segment label, "green" or
+"yellow". GREEN is the invite tree under the roots the owner mints
+by hand. YELLOW is the tree under the PUBLIC ROOT: a stranger who
+finds the bot's public address (a promoter posts the bot address,
+not an invite link) walks in with no invite and becomes a child of
+the public root, in a segment treated as potentially dangerous —
+first to burn, and a burn there never reaches green.
+
+The zone is INHERITED, not door-based (the owner's correction of
+28 Dec 2026, 20:03): a user registered through an invite takes
+their PARENT's segment, at any depth. Yellow is a full tree —
+parents, branches, invite chains, fully traceable — identical in
+structure to green; the only difference between the zones is their
+root (manual roots are green, the public root is yellow). Moving a
+user between zones is a later mechanism, deliberately not built.
+
+    POST /admin/public-root  {"display_name"} — create the public
+                            root, once. Idempotent: if it already
+                            exists, the existing one is returned.
+    POST /telegram/register-walkin  {"telegram_id", "display_name"}
+                            — bind a Telegram account as a walk-in:
+                            a child of the public root, segment
+                            yellow. 409 if the account is already
+                            bound; 503 while no public root exists
+                            (the public door is closed).
+
+    Every user dict the API returns carries "segment" (and roots
+    carry "is_public_root"), so the bot, the panel and the state
+    endpoints all see the zone without a second lookup.
+
 Deployment values (what a rendered config points at — supplied by the
 operator, never committed; the defaults below are documentation
 placeholders, not live values):
@@ -41,6 +72,15 @@ placeholders, not live values):
     J4M_EDGE_TUIC_PORT       (default: 8443)
     J4M_EDGE_TLS_SERVER_NAME TLS name of the UDP legs (default: edge host)
     J4M_EDGE_ALLOW_INSECURE  "1" while the edge serves a self-signed cert
+    J4M_EDGE_YELLOW_*        the same six values for the YELLOW zone
+                            (stage 6.5). Each one falls back to its
+                            J4M_EDGE_* counterpart when unset, so both
+                            zones share one edge until the operator
+                            points yellow at an edge of its own — a
+                            config change, never a code change. (The
+                            REALITY params stay shared: they belong to
+                            the node behind the edge, and today one
+                            node serves both zones.)
     J4M_REALITY_PUBLIC_KEY   REALITY public key of the segment
     J4M_REALITY_SHORT_ID     REALITY short id of the segment
     J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.example.com)
@@ -127,6 +167,12 @@ from renderers.singbox_links import render_bundle
 
 SUBSCRIPTION_LABEL = "J4M"
 
+# The two zones (stage 6.5). Green = the invite tree; yellow = the
+# public walk-in segment under the public root.
+SEGMENT_GREEN = "green"
+SEGMENT_YELLOW = "yellow"
+SEGMENTS = (SEGMENT_GREEN, SEGMENT_YELLOW)
+
 RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
 
 SCHEMA = """
@@ -135,6 +181,8 @@ CREATE TABLE IF NOT EXISTS users (
     parent_id INTEGER REFERENCES users(id),
     display_name TEXT NOT NULL,
     telegram_id INTEGER,
+    segment TEXT NOT NULL DEFAULT 'green',
+    is_public_root INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
     created_at REAL NOT NULL
 );
@@ -225,6 +273,41 @@ class Core:
             tls_server_name=env.get("J4M_EDGE_TLS_SERVER_NAME", ""),
             allow_insecure=env.get("J4M_EDGE_ALLOW_INSECURE", "0") == "1",
         )
+        # The yellow zone's edge endpoint (stage 6.5). Every value
+        # falls back to the default (green) edge, field by field, so
+        # an unset J4M_EDGE_YELLOW_* means "same edge as green" —
+        # which is the test deployment today. Pointing yellow at its
+        # own edge later is purely an env change.
+        base = self.edge
+        self.edge_yellow = EdgeEndpoint(
+            host=env.get("J4M_EDGE_YELLOW_HOST", base.host),
+            vless_port=int(
+                env.get(
+                    "J4M_EDGE_YELLOW_VLESS_PORT", str(base.vless_port)
+                )
+            ),
+            hysteria2_port=int(
+                env.get(
+                    "J4M_EDGE_YELLOW_HYSTERIA2_PORT",
+                    str(base.hysteria2_port),
+                )
+            ),
+            tuic_port=int(
+                env.get(
+                    "J4M_EDGE_YELLOW_TUIC_PORT", str(base.tuic_port)
+                )
+            ),
+            tls_server_name=env.get(
+                "J4M_EDGE_YELLOW_TLS_SERVER_NAME", base.tls_server_name
+            ),
+            allow_insecure=(
+                env.get(
+                    "J4M_EDGE_YELLOW_ALLOW_INSECURE",
+                    "1" if base.allow_insecure else "0",
+                )
+                == "1"
+            ),
+        )
         self.reality = RealityParams(
             public_key=env.get("J4M_REALITY_PUBLIC_KEY", ""),
             short_id=env.get("J4M_REALITY_SHORT_ID", ""),
@@ -259,6 +342,10 @@ class Core:
         cannot add a UNIQUE column after the fact, so enforce it with
         a unique index — which still allows any number of NULLs
         (users with no Telegram binding).
+
+        Stage 6.5 added users.segment (the zone label: everyone who
+        already exists is green — they all came through the tree) and
+        users.is_public_root (flags the one public root).
         """
         cols = [
             r["name"]
@@ -271,6 +358,25 @@ class Core:
         self.db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id"
             " ON users(telegram_id)"
+        )
+        if "segment" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN segment TEXT NOT NULL"
+                " DEFAULT 'green'"
+            )
+        if "is_public_root" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN is_public_root INTEGER"
+                " NOT NULL DEFAULT 0"
+            )
+        # The public root is the YELLOW root (owner's ruling,
+        # 28 Dec 2026): stage 6.5 minted it with the default green
+        # label before the ruling landed. Correct the fixture row so
+        # the whole yellow tree — root included — carries one zone.
+        # A no-op on fresh databases and on every later start.
+        self.db.execute(
+            "UPDATE users SET segment = 'yellow'"
+            " WHERE is_public_root = 1 AND segment != 'yellow'"
         )
         # Stage 6 added nodes.engine (the per-node engine toggle).
         node_cols = [
@@ -305,11 +411,26 @@ class Core:
         )
         return {"subscription": sub, "invite": inv}
 
-    def _create_user(self, parent_id, display_name, telegram_id=None):
+    def _create_user(
+        self,
+        parent_id,
+        display_name,
+        telegram_id=None,
+        segment=SEGMENT_GREEN,
+        is_public_root=0,
+    ):
         cur = self.db.execute(
             "INSERT INTO users (parent_id, display_name, telegram_id,"
-            " status, created_at) VALUES (?, ?, ?, 'active', ?)",
-            (parent_id, display_name, telegram_id, now()),
+            " segment, is_public_root, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, 'active', ?)",
+            (
+                parent_id,
+                display_name,
+                telegram_id,
+                segment,
+                is_public_root,
+                now(),
+            ),
         )
         user_id = cur.lastrowid
         self._mint_credentials(user_id)
@@ -370,6 +491,22 @@ class Core:
                 return r["ts"]
         return None
 
+    def _edge_for(self, segment):
+        """The client-facing edge endpoint for a zone. Green renders
+        the default edge; yellow renders its own endpoint, which —
+        field by field — falls back to the default edge until the
+        operator gives yellow an edge of its own (stage 6.5)."""
+        if segment == SEGMENT_YELLOW:
+            return self.edge_yellow
+        return self.edge
+
+    def _public_root(self):
+        row = self.db.execute(
+            "SELECT * FROM users WHERE is_public_root = 1"
+            " ORDER BY id LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
     # -- operations (each returns (status_code, dict)) -----------------
     def create_root(self, display_name):
         with self.lock:
@@ -377,6 +514,49 @@ class Core:
             self._event("root_created", {"user_id": user["id"]})
             self.db.commit()
             return 201, {"user": user, "links": links}
+
+    def create_public_root(self, display_name):
+        """The public root (stage 6.5): the one root whose children
+        are the yellow walk-ins. Created once, through the admin API;
+        calling again returns the existing root instead of minting a
+        second one — there is exactly one public door."""
+        with self.lock:
+            existing = self._public_root()
+            if existing is not None:
+                return 200, {
+                    "user": existing,
+                    "links": {
+                        "subscription": self._live_token(
+                            "subscriptions", "user_id", existing["id"]
+                        ),
+                        "invite": self._live_token(
+                            "invites", "owner_id", existing["id"]
+                        ),
+                    },
+                    "created": False,
+                }
+            # The public root IS the yellow root (owner's ruling,
+            # 28 Dec 2026): manual roots are green, this one is
+            # yellow, and every descendant inherits from it.
+            user, links = self._create_user(
+                None,
+                display_name,
+                segment=SEGMENT_YELLOW,
+                is_public_root=1,
+            )
+            self._event("public_root_created", {"user_id": user["id"]})
+            self.db.commit()
+            return 201, {"user": user, "links": links, "created": True}
+
+    def _segment_of(self, user_id):
+        """A user's zone, defaulting to green for a row that somehow
+        predates the label. Caller holds the lock."""
+        row = self.db.execute(
+            "SELECT segment FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if row is None:
+            return SEGMENT_GREEN
+        return row["segment"] or SEGMENT_GREEN
 
     def register(self, invite_token, display_name):
         with self.lock:
@@ -387,7 +567,14 @@ class Core:
             if row is None:
                 return 400, {"error": "invalid or revoked invite"}
             parent_id = row["owner_id"]
-            user, links = self._create_user(parent_id, display_name)
+            # The zone is inherited (owner's correction, 28 Dec
+            # 2026): a child of a yellow parent is yellow, at any
+            # depth — the invite door changes nothing about the zone.
+            user, links = self._create_user(
+                parent_id,
+                display_name,
+                segment=self._segment_of(parent_id),
+            )
             self._event(
                 "user_registered",
                 {"user_id": user["id"], "parent_id": parent_id},
@@ -424,8 +611,12 @@ class Core:
             if row is None:
                 return 400, {"error": "invalid or revoked invite"}
             parent_id = row["owner_id"]
+            # Inherited zone, exactly like /register (see there).
             user, links = self._create_user(
-                parent_id, display_name, telegram_id=telegram_id
+                parent_id,
+                display_name,
+                telegram_id=telegram_id,
+                segment=self._segment_of(parent_id),
             )
             self._event(
                 "telegram_registered",
@@ -433,6 +624,46 @@ class Core:
                     "user_id": user["id"],
                     "parent_id": parent_id,
                     "telegram_id": telegram_id,
+                },
+            )
+            self.db.commit()
+            return 201, {"user": user, "links": links}
+
+    def telegram_register_walkin(self, telegram_id, display_name):
+        """Register a public walk-in (stage 6.5): no invite, no real
+        parent. The new user becomes a child of the public root and
+        lands in the YELLOW segment — same two permanent links and
+        the same rights inside its zone as any green user, but its
+        traffic renders through the yellow edge endpoint, and its
+        zone is the one that burns first and never touches green.
+
+        409 when the Telegram account is already bound (to anyone,
+        green or yellow); 503 while no public root exists — the
+        public door opens only when the operator creates the root.
+        """
+        with self.lock:
+            existing = self._user_by_telegram(telegram_id)
+            if existing is not None:
+                return 409, {
+                    "error": "telegram account already bound",
+                    "user_id": existing["id"],
+                }
+            root = self._public_root()
+            if root is None or root["status"] != "active":
+                return 503, {"error": "public registration is not open"}
+            user, links = self._create_user(
+                root["id"],
+                display_name,
+                telegram_id=telegram_id,
+                segment=SEGMENT_YELLOW,
+            )
+            self._event(
+                "telegram_registered_walkin",
+                {
+                    "user_id": user["id"],
+                    "parent_id": root["id"],
+                    "telegram_id": telegram_id,
+                    "segment": SEGMENT_YELLOW,
                 },
             )
             self.db.commit()
@@ -523,7 +754,11 @@ class Core:
                 hysteria2_password=creds["hysteria2_password"],
                 tuic_uuid=creds["tuic_uuid"],
                 tuic_password=creds["tuic_password"],
-                edge=self.edge,
+                # Per-segment edge (stage 6.5): a yellow user's config
+                # points at the yellow edge endpoint; green at the
+                # default. Until the operator splits them, both are
+                # the same edge — by env, not by code.
+                edge=self._edge_for(user.get("segment")),
                 reality=self.reality,
                 protocols=ENGINE_PROTOCOLS[self._active_engine()],
             )
@@ -858,6 +1093,17 @@ def make_handler(core, api_tokens):
                     return self._send(400, {"error": "display_name required"})
                 code, obj = core.create_root(name)
                 return self._send(code, obj)
+            if path == "/admin/public-root":
+                # Stage 6.5: the public root, created once. The name
+                # defaults to «عمومی» ("public") — it is a fixture of
+                # the system, not a person.
+                name = body.get("display_name") or "عمومی"
+                if not isinstance(name, str):
+                    return self._send(
+                        400, {"error": "display_name must be a string"}
+                    )
+                code, obj = core.create_public_root(name)
+                return self._send(code, obj)
             if path == "/register":
                 token = body.get("invite_token")
                 name = body.get("display_name")
@@ -885,6 +1131,25 @@ def make_handler(core, api_tokens):
                         },
                     )
                 code, obj = core.telegram_register(token, telegram_id, name)
+                return self._send(code, obj)
+            if path == "/telegram/register-walkin":
+                telegram_id = body.get("telegram_id")
+                name = body.get("display_name")
+                if (
+                    not name
+                    or not isinstance(telegram_id, int)
+                    or isinstance(telegram_id, bool)
+                ):
+                    return self._send(
+                        400,
+                        {
+                            "error": "telegram_id and display_name"
+                            " required"
+                        },
+                    )
+                code, obj = core.telegram_register_walkin(
+                    telegram_id, name
+                )
                 return self._send(code, obj)
             if path == "/admin/nodes":
                 name = body.get("name")

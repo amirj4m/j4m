@@ -200,10 +200,111 @@ class BotTest(unittest.TestCase):
 
     # -- the tests ---------------------------------------------------------
 
-    def test_stranger_without_invite_is_refused(self):
+    def make_public_root(self):
+        code, obj = self.raw(
+            "POST", "/admin/public-root", {"display_name": "عمومی"}
+        )
+        self.assertIn(code, (200, 201), obj)
+        return obj["user"]
+
+    def button_datas(self):
+        markups = [m["markup"] for m in self.transport.sent if m["markup"]]
+        return [
+            btn["callback_data"]
+            for kb in markups
+            for row in kb["inline_keyboard"]
+            for btn in row
+        ]
+
+    # -- stage 6.5: the front-door question and the yellow door ---------
+
+    def test_start_without_invite_asks_referral_question(self):
         self.bot.handle_update(self.msg(1001, "/start"))
-        self.assertIn("لینک دعوت", self.transport.all_text())
+        self.assertIn("از طرف کسی معرفی شدی؟", self.transport.all_text())
+        datas = self.button_datas()
+        self.assertIn("ref_yes", datas)
+        self.assertIn("ref_no", datas)
+        # Asked, but not registered: the question alone mints nobody.
         self.assertIsNone(self.bot.core.telegram_state(1001))
+
+    def test_no_public_root_means_walkin_closed(self):
+        # Runs before any test that creates the public root (shared
+        # class DB, alphabetical order): with no public root in the
+        # core, the yellow door is closed and says so.
+        self.bot.handle_update(self.msg(1011, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1011, "ref_no"))
+        self.assertIn("ورودی عمومی باز نیست", self.transport.all_text())
+        self.assertIsNone(self.bot.core.telegram_state(1011))
+
+    def test_referral_yes_button_points_to_invite_link(self):
+        self.bot.handle_update(self.msg(1012, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1012, "ref_yes"))
+        self.assertIn("لینک دعوتی", self.transport.all_text())
+        self.assertIn("Start", self.transport.all_text())
+        self.assertIsNone(self.bot.core.telegram_state(1012))
+
+    def test_referral_no_registers_yellow_with_warning(self):
+        pub = self.make_public_root()
+        self.bot.handle_update(self.msg(1013, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1013, "ref_no"))
+        state = self.bot.core.telegram_state(1013)
+        self.assertIsNotNone(state)
+        user, links = state
+        # Yellow zone: child of the public root, no real parent.
+        self.assertEqual(user["segment"], "yellow")
+        self.assertEqual(user["parent_id"], pub["id"])
+        text = self.transport.all_text()
+        # The same red warning green gets, plus the one honest line
+        # about the separate public section.
+        self.assertIn("🔴", text)
+        self.assertIn("باطل می‌شود", text)
+        self.assertIn("بخش عمومی", text)
+        # The menu followed, and the issued subscription serves.
+        self.assertTrue(self.button_datas())
+        self.assertEqual(self.fetch_sub(links["subscription"]), 200)
+
+    def test_walkin_user_has_full_menu_rights(self):
+        self.make_public_root()
+        self.bot.handle_update(self.msg(1014, "/start"))
+        self.bot.handle_update(self.cb(1014, "ref_no"))
+        walkin, links = self.bot.core.telegram_state(1014)
+        self.assertEqual(walkin["segment"], "yellow")
+
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1014, "sub"))
+        self.assertIn(
+            f"{SUB_BASE}/sub/{links['subscription']}",
+            self.transport.all_text(),
+        )
+        self.transport.clear()
+        self.bot.handle_update(self.cb(1014, "invite"))
+        self.assertIn(
+            f"https://t.me/{BOT_USERNAME}?start={links['invite']}",
+            self.transport.all_text(),
+        )
+
+        # Resets work for yellow exactly as for green: the old door
+        # dies, a new one is issued.
+        old_token = links["subscription"]
+        self.bot.handle_update(self.cb(1014, "reset_sub"))
+        self.bot.handle_update(self.cb(1014, "reset_sub_yes"))
+        _, new_links = self.bot.core.telegram_state(1014)
+        self.assertNotEqual(new_links["subscription"], old_token)
+        self.assertEqual(self.fetch_sub(old_token), 404)
+        self.assertEqual(self.fetch_sub(new_links["subscription"]), 200)
+
+        # And a yellow user's invitee is YELLOW too (owner's ruling,
+        # 28 Dec 2026): the zone is inherited from the parent at any
+        # depth — yellow is a full tree with parents and branches,
+        # not a waiting room whose children escape into green.
+        child, _ = self.register_via_bot(
+            1015, new_links["invite"], "Yellow's Child"
+        )
+        self.assertEqual(child["segment"], "yellow")
+        self.assertEqual(child["parent_id"], walkin["id"])
 
     def test_stranger_with_bad_invite_is_refused(self):
         self.bot.handle_update(self.msg(1002, "/start " + "0" * 32))

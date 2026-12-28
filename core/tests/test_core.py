@@ -559,6 +559,181 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertIn("error", obj)
 
+    # -- stage 6.5: two zones (green tree / yellow walk-ins) -------------
+
+    def test_stage65_tree_users_are_green(self):
+        root = self.make_root("Root 65G")
+        self.assertEqual(root["user"]["segment"], "green")
+        self.assertEqual(root["user"]["is_public_root"], 0)
+        tid = 910066
+        code, child = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": tid,
+                "display_name": "Green Child",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        self.assertEqual(child["user"]["segment"], "green")
+        self.assertEqual(child["user"]["parent_id"], root["user"]["id"])
+        # The state endpoint exposes the segment too.
+        code, state = self.call("GET", f"/telegram/users/{tid}")
+        self.assertEqual(code, 200, state)
+        self.assertEqual(state["user"]["segment"], "green")
+
+    def test_stage65_walkin_closed_until_public_root_then_fallback(self):
+        tid = 910065
+        # No public root yet: the public door is closed, and nobody
+        # is minted by knocking on it.
+        code, obj = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": tid, "display_name": "Early Walker"},
+        )
+        self.assertEqual(code, 503, obj)
+        code, _ = self.call("GET", f"/telegram/users/{tid}")
+        self.assertEqual(code, 404)
+
+        # Create the public root — once. A second call returns the
+        # same root instead of minting another public door.
+        code, pub = self.call(
+            "POST", "/admin/public-root", {"display_name": "عمومی"}
+        )
+        self.assertEqual(code, 201, pub)
+        self.assertTrue(pub["created"])
+        self.assertEqual(pub["user"]["is_public_root"], 1)
+        self.assertIsNone(pub["user"]["parent_id"])
+        code, again = self.call(
+            "POST", "/admin/public-root", {"display_name": "عمومی"}
+        )
+        self.assertEqual(code, 200, again)
+        self.assertFalse(again["created"])
+        self.assertEqual(again["user"]["id"], pub["user"]["id"])
+
+        # Now the walk-in lands: yellow segment, child of the public
+        # root, Telegram bound, both links minted.
+        code, walkin = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": tid, "display_name": "Walker"},
+        )
+        self.assertEqual(code, 201, walkin)
+        self.assertEqual(walkin["user"]["segment"], "yellow")
+        self.assertEqual(walkin["user"]["parent_id"], pub["user"]["id"])
+        self.assertEqual(walkin["user"]["telegram_id"], tid)
+        self.assertTrue(walkin["links"]["subscription"])
+        self.assertTrue(walkin["links"]["invite"])
+        code, state = self.call("GET", f"/telegram/users/{tid}")
+        self.assertEqual(code, 200, state)
+        self.assertEqual(state["user"]["segment"], "yellow")
+        self.assertEqual(state["links"], walkin["links"])
+
+        # This core has no J4M_EDGE_YELLOW_* configured, so the
+        # yellow subscription falls back to the default edge —
+        # field-by-field fallback, proven on the wire.
+        code, text = self.fetch_sub(walkin["links"]["subscription"])
+        self.assertEqual(code, 200)
+        links = self.decode_bundle(text)
+        self.assertEqual(len(links), 3)
+        for link in links:
+            parts = urlparse(link)
+            self.assertEqual(parts.hostname, EDGE_HOST)
+            self.assertEqual(parts.port, EDGE_PORTS[parts.scheme])
+
+        # The same Telegram account cannot walk in twice.
+        code, obj = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": tid, "display_name": "Walker Again"},
+        )
+        self.assertEqual(code, 409, obj)
+        self.assertEqual(obj["user_id"], walkin["user"]["id"])
+
+        code, events = self.call("GET", "/events")
+        kinds = [e["kind"] for e in events["events"]]
+        self.assertIn("public_root_created", kinds)
+        self.assertIn("telegram_registered_walkin", kinds)
+
+    def test_stage65_zone_is_inherited_down_the_tree(self):
+        # Owner's correction (28 Dec 2026, 20:03): the zone comes
+        # from the tree's root and is inherited at any depth — it is
+        # NOT chosen by which door a user entered through. Yellow is
+        # a full tree: parents, branches, invite chains.
+        code, pub = self.call(
+            "POST", "/admin/public-root", {"display_name": "عمومی"}
+        )
+        self.assertIn(code, (200, 201), pub)
+        # The public root itself is yellow; manual roots are green.
+        self.assertEqual(pub["user"]["segment"], "yellow")
+
+        code, walkin = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": 910070, "display_name": "Yellow Parent"},
+        )
+        self.assertEqual(code, 201, walkin)
+        self.assertEqual(walkin["user"]["segment"], "yellow")
+
+        # Child of the walk-in, through the walk-in's own invite:
+        # yellow — the invite door does not wash the zone off.
+        code, child = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": walkin["links"]["invite"],
+                "telegram_id": 910071,
+                "display_name": "Yellow Child",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        self.assertEqual(child["user"]["segment"], "yellow")
+        self.assertEqual(
+            child["user"]["parent_id"], walkin["user"]["id"]
+        )
+
+        # Grandchild, through the child's invite via plain /register:
+        # still yellow, parented on the child.
+        code, grandchild = self.call(
+            "POST",
+            "/register",
+            {
+                "invite_token": child["links"]["invite"],
+                "display_name": "Yellow Grandchild",
+            },
+        )
+        self.assertEqual(code, 201, grandchild)
+        self.assertEqual(grandchild["user"]["segment"], "yellow")
+        self.assertEqual(
+            grandchild["user"]["parent_id"], child["user"]["id"]
+        )
+
+        # The green tree is untouched by all of this: a manual root's
+        # chain stays green at the same depths.
+        green = self.make_root("Root 65Inherit")
+        self.assertEqual(green["user"]["segment"], "green")
+        code, gchild = self.call(
+            "POST",
+            "/register",
+            {
+                "invite_token": green["links"]["invite"],
+                "display_name": "Green Child",
+            },
+        )
+        self.assertEqual(code, 201, gchild)
+        self.assertEqual(gchild["user"]["segment"], "green")
+        code, ggrandchild = self.call(
+            "POST",
+            "/register",
+            {
+                "invite_token": gchild["links"]["invite"],
+                "display_name": "Green Grandchild",
+            },
+        )
+        self.assertEqual(code, 201, ggrandchild)
+        self.assertEqual(ggrandchild["user"]["segment"], "green")
+
     def test_bot_token_authenticates_and_garbage_does_not(self):
         # The bot's own credential works on the internal API...
         code, obj = self.call_as(BOT_TOKEN, "GET", "/events")
@@ -718,6 +893,207 @@ class CoreTest(unittest.TestCase):
                 self.fail(f"expected 401, got {resp.status}")
         except urllib.error.HTTPError as e:
             self.assertEqual(e.code, 401)
+
+
+class Stage65YellowEdgeTest(unittest.TestCase):
+    """Stage 6.5 with J4M_EDGE_YELLOW_* configured: yellow traffic
+    must render through the YELLOW edge endpoint while green keeps
+    the default one. Boots its own core (the main class's core has
+    no yellow env, which is exactly the fallback case it proves)."""
+
+    YELLOW_HOST = "edge-yellow.example.invalid"
+    YELLOW_PORTS = {"vless": 12443, "hysteria2": 12443, "tuic": 12843}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
+            J4M_CORE_DB=os.path.join(cls.tmp.name, "test-core.db"),
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_EDGE_YELLOW_HOST=cls.YELLOW_HOST,
+            J4M_EDGE_YELLOW_VLESS_PORT=str(cls.YELLOW_PORTS["vless"]),
+            J4M_EDGE_YELLOW_HYSTERIA2_PORT=str(
+                cls.YELLOW_PORTS["hysteria2"]
+            ),
+            J4M_EDGE_YELLOW_TUIC_PORT=str(cls.YELLOW_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=2):
+                    break
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", f"Bearer {TEST_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def fetch_sub(self, token, fmt=None):
+        path = f"/sub/{token}" + (f"?format={fmt}" if fmt else "")
+        req = urllib.request.Request(self.base + path)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def ensure_public_root(self):
+        code, pub = self.call(
+            "POST", "/admin/public-root", {"display_name": "عمومی"}
+        )
+        self.assertIn(code, (200, 201), pub)
+        return pub["user"]
+
+    def walkin(self, tid, name="Walker"):
+        code, obj = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": tid, "display_name": name},
+        )
+        self.assertEqual(code, 201, obj)
+        return obj
+
+    def test_walkin_subscription_points_at_yellow_edge(self):
+        pub = self.ensure_public_root()
+        walkin = self.walkin(920001)
+        self.assertEqual(walkin["user"]["segment"], "yellow")
+        self.assertEqual(walkin["user"]["parent_id"], pub["id"])
+
+        code, text = self.fetch_sub(walkin["links"]["subscription"])
+        self.assertEqual(code, 200)
+        links = base64.b64decode(text).decode().split("\n")
+        self.assertEqual(len(links), 3)
+        for link in links:
+            parts = urlparse(link)
+            # Every protocol leg: the yellow edge, only the yellow edge.
+            self.assertEqual(parts.hostname, self.YELLOW_HOST)
+            self.assertEqual(
+                parts.port, self.YELLOW_PORTS[parts.scheme]
+            )
+            self.assertNotEqual(parts.hostname, EDGE_HOST)
+
+    def test_yellow_singbox_and_clash_formats_use_yellow_edge(self):
+        self.ensure_public_root()
+        walkin = self.walkin(920002)
+        token = walkin["links"]["subscription"]
+
+        code, text = self.fetch_sub(token, "singbox")
+        self.assertEqual(code, 200)
+        client = json.loads(text)
+        for outbound in client["outbounds"]:
+            if "server" in outbound:
+                self.assertEqual(outbound["server"], self.YELLOW_HOST)
+
+        code, text = self.fetch_sub(token, "clash")
+        self.assertEqual(code, 200)
+        self.assertIn(self.YELLOW_HOST, text)
+        self.assertNotIn(EDGE_HOST, text)
+
+    def test_invite_child_stays_green_on_default_edge(self):
+        code, root = self.call(
+            "POST", "/admin/roots", {"display_name": "Root 65Y"}
+        )
+        self.assertEqual(code, 201, root)
+        code, child = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": 920003,
+                "display_name": "Green Child",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        self.assertEqual(child["user"]["segment"], "green")
+
+        code, text = self.fetch_sub(child["links"]["subscription"])
+        self.assertEqual(code, 200)
+        for link in base64.b64decode(text).decode().split("\n"):
+            parts = urlparse(link)
+            self.assertEqual(parts.hostname, EDGE_HOST)
+            self.assertEqual(parts.port, EDGE_PORTS[parts.scheme])
+
+    def test_bound_accounts_cannot_walk_in(self):
+        pub = self.ensure_public_root()
+        # An invite-bound (green) account knocking on the public door:
+        code, root = self.call(
+            "POST", "/admin/roots", {"display_name": "Root 65Y2"}
+        )
+        self.assertEqual(code, 201, root)
+        code, child = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": 920004,
+                "display_name": "Green First",
+            },
+        )
+        self.assertEqual(code, 201, child)
+        code, obj = self.call(
+            "POST",
+            "/telegram/register-walkin",
+            {"telegram_id": 920004, "display_name": "Second Try"},
+        )
+        self.assertEqual(code, 409, obj)
+        self.assertEqual(obj["user_id"], child["user"]["id"])
+        # And a yellow account cannot re-register as green either:
+        # one Telegram account, one user, one zone.
+        walkin = self.walkin(920005)
+        code, obj = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": 920005,
+                "display_name": "Zone Hopper",
+            },
+        )
+        self.assertEqual(code, 409, obj)
+        self.assertEqual(obj["user_id"], walkin["user"]["id"])
+        self.assertEqual(pub["id"], walkin["user"]["parent_id"])
 
 
 if __name__ == "__main__":

@@ -9,9 +9,16 @@ the core is the only writer; the bot is a remote control with a
 Persian face.
 
 Issuance law (from the design, not negotiable in code):
-  * A stranger gets nothing. Registration happens only through a
-    live invite deep link (t.me/<bot>?start=<invite_token>), and the
-    new user becomes the invite owner's child in the tree.
+  * Two doors, two zones (stage 6.5, design §۴.۱۳). The GREEN door
+    is a live invite deep link (t.me/<bot>?start=<invite_token>):
+    the new user becomes the invite owner's child in the tree,
+    where everyone has a parent and everyone is identifiable. The
+    YELLOW door is the bot's public address itself: a stranger with
+    no invite is asked «از طرف کسی معرفی شدی؟» ("were you referred
+    by someone?") — "yes" points them back to their invite link;
+    "no" registers them as a walk-in under the public root, in the
+    isolated yellow segment: same links and rights inside their
+    zone, but treated as potentially dangerous and first to burn.
   * One Telegram account binds to exactly one user (the core enforces
     it; the bot just shows the result).
   * Every user has exactly two permanent links — subscription and
@@ -71,13 +78,28 @@ WARNING_TEXT = (
     "پخش لینک دعوت آزاد و نامحدود است و هیچ‌وقت جریمه ندارد."
 )
 
-REFUSAL_TEXT = (
-    "سلام! 👋\n\n"
-    "برای گرفتن کانفیگ J4M باید با یک لینک دعوت وارد شوی. اگر کسی "
-    "لینک دعوت برایت فرستاده، روی همان لینک بزن و دکمهٔ Start را "
-    "فشار بده.\n\n"
-    "اگر لینک دعوت نداری، از یکی از کاربرهای J4M بخواه لینک دعوتش "
-    "را برایت بفرستد."
+QUESTION_TEXT = "سلام! 👋\n\nاز طرف کسی معرفی شدی؟"
+
+REFERRAL_YES_TEXT = (
+    "پس لینک دعوتی که برایت فرستاده‌اند را باز کن — روی همان لینک "
+    "بزن و دکمهٔ Start را فشار بده؛ ثبت‌نامت خودکار با همان لینک "
+    "انجام می‌شود و در بخش اصلی قرار می‌گیری.\n\n"
+    "اگر لینک را گم کرده‌ای، از کسی که معرفی‌ات کرده بخواه دوباره "
+    "برایت بفرستد."
+)
+
+# The yellow warning is the green warning, word for word, plus one
+# honest line: public walk-ins sit in a separate section. They are
+# told so to their face — no quiet second-class treatment.
+YELLOW_EXTRA_LINE = (
+    "یک نکتهٔ شفاف: چون بدون دعوت آمده‌ای، حسابت در بخش عمومی و "
+    "جدا از بقیه قرار می‌گیرد."
+)
+
+WALKIN_CLOSED_TEXT = (
+    "الان ورودی عمومی باز نیست. اگر لینک دعوت داری، همان را باز "
+    "کن؛ اگر نداری، از یکی از کاربرهای J4M بخواه لینک دعوتش را "
+    "برایت بفرستد."
 )
 
 BAD_INVITE_TEXT = (
@@ -135,6 +157,25 @@ def cooldown_text(retry_after):
         "⏳ هنوز زود است؛ ریست لینک کول‌داون دارد.\n"
         f"{fa_duration(retry_after)} دیگر دوباره تلاش کن."
     )
+
+
+def question_keyboard():
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "بله، لینک دعوت دارم",
+                    "callback_data": "ref_yes",
+                }
+            ],
+            [
+                {
+                    "text": "نه، همین‌طوری اومدم",
+                    "callback_data": "ref_no",
+                }
+            ],
+        ]
+    }
 
 
 def menu_keyboard():
@@ -204,6 +245,16 @@ class CoreClient:
             "/telegram/register",
             {
                 "invite_token": invite_token,
+                "telegram_id": telegram_id,
+                "display_name": display_name,
+            },
+        )
+
+    def telegram_register_walkin(self, telegram_id, display_name):
+        return self._call(
+            "POST",
+            "/telegram/register-walkin",
+            {
                 "telegram_id": telegram_id,
                 "display_name": display_name,
             },
@@ -295,6 +346,10 @@ class Bot:
     def _send_menu(self, chat_id):
         self.tg.send_message(chat_id, MENU_TEXT, menu_keyboard())
 
+    def _send_question(self, chat_id):
+        # The front-door question (stage 6.5): referred, or walk-in?
+        self.tg.send_message(chat_id, QUESTION_TEXT, question_keyboard())
+
     def _state(self, telegram_id):
         return self.core.telegram_state(telegram_id)
 
@@ -341,11 +396,11 @@ class Bot:
             return self.tg.send_message(chat_id, ROOT_ASK_NAME_TEXT)
 
         # Anything else: known users get the menu, strangers get the
-        # refusal. (/root from a non-admin lands here too — for them
-        # the command simply does not exist.)
+        # front-door question. (/root from a non-admin lands here too
+        # — for them the command simply does not exist.)
         if self._state(telegram_id) is not None:
             return self._send_menu(chat_id)
-        return self.tg.send_message(chat_id, REFUSAL_TEXT)
+        return self._send_question(chat_id)
 
     def _start(self, chat_id, telegram_id, from_user, payload):
         # Log who knocked — the owner reads his own Telegram ID from
@@ -360,7 +415,9 @@ class Bot:
             # Already bound: the menu, whatever the payload says.
             return self._send_menu(chat_id)
         if not payload:
-            return self.tg.send_message(chat_id, REFUSAL_TEXT)
+            # No invite in hand: ask the question (stage 6.5). The
+            # two buttons below the question are the two doors.
+            return self._send_question(chat_id)
         code, obj = self.core.telegram_register(
             payload, telegram_id, self._display_name(from_user)
         )
@@ -372,6 +429,27 @@ class Bot:
             # Bound between our state check and the register call.
             return self._send_menu(chat_id)
         return self.tg.send_message(chat_id, BAD_INVITE_TEXT)
+
+    def _register_walkin(self, chat_id, telegram_id, from_user):
+        """The yellow door (stage 6.5): the stranger tapped «نه،
+        همین‌طوری اومدم» — register them under the public root, in
+        the yellow segment, with the same warning plus the one
+        honest line about the separate section."""
+        code, obj = self.core.telegram_register_walkin(
+            telegram_id, self._display_name(from_user)
+        )
+        if code == 201:
+            self.tg.send_message(
+                chat_id, WARNING_TEXT + "\n\n" + YELLOW_EXTRA_LINE
+            )
+            self.tg.send_message(chat_id, WELCOME_TEXT)
+            return self._send_menu(chat_id)
+        if code == 409:
+            # Bound between the question and the tap.
+            return self._send_menu(chat_id)
+        # No public root yet (503) or the core is unreachable: the
+        # public door is closed right now — say so plainly.
+        return self.tg.send_message(chat_id, WALKIN_CLOSED_TEXT)
 
     def _mint_root(self, chat_id, name):
         code, obj = self.core.create_root(name)
@@ -394,13 +472,22 @@ class Bot:
     def _handle_callback(self, query):
         self.tg.answer_callback(query["id"])
         chat_id = query["message"]["chat"]["id"]
-        telegram_id = (query.get("from") or {}).get("id")
+        from_user = query.get("from") or {}
+        telegram_id = from_user.get("id")
         data = query.get("data") or ""
         if telegram_id is None:
             return
         state = self._state(telegram_id)
         if state is None:
-            return self.tg.send_message(chat_id, REFUSAL_TEXT)
+            # Unbound: the only buttons that mean anything are the
+            # two doors under the front-door question (stage 6.5).
+            if data == "ref_yes":
+                return self.tg.send_message(chat_id, REFERRAL_YES_TEXT)
+            if data == "ref_no":
+                return self._register_walkin(
+                    chat_id, telegram_id, from_user
+                )
+            return self._send_question(chat_id)
         user, links = state
         user_id = user["id"]
 
