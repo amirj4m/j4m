@@ -146,6 +146,17 @@ class CoreTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
 
+    def fetch_sub_fmt(self, token, fmt):
+        """GET /sub/{token}?format=... — raw text, no bearer header."""
+        req = urllib.request.Request(
+            self.base + f"/sub/{token}?format={fmt}"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
     def credentials_of(self, user_id):
         db = sqlite3.connect(self.db_path)
         db.row_factory = sqlite3.Row
@@ -555,6 +566,150 @@ class CoreTest(unittest.TestCase):
         # ...and a wrong credential is still rejected.
         code, obj = self.call_as("not-a-real-token", "GET", "/events")
         self.assertEqual(code, 401)
+
+    # -- stage 6: engine toggle + multi-format subscriptions -------------
+
+    def test_stage6_engine_toggle_and_formats(self):
+        root = self.make_root("Root S6")
+        user_id = root["user"]["id"]
+        token = root["links"]["subscription"]
+        creds = self.credentials_of(user_id)
+
+        # Default engine (sing-box, the front engine): three links.
+        code, text = self.fetch_sub(token)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(self.decode_bundle(text)), 3)
+        code, cfg = self.call("GET", "/nodes/config")
+        self.assertEqual(cfg["engine"], "singbox")
+
+        # The active engine is the first registered node's; make sure
+        # one exists, then toggle THAT node.
+        code, nodes = self.call("GET", "/nodes")
+        if not nodes["nodes"]:
+            code, obj = self.call(
+                "POST", "/admin/nodes", {"name": "node-s6"}
+            )
+            self.assertEqual(code, 201, obj)
+            code, nodes = self.call("GET", "/nodes")
+        node_id = nodes["nodes"][0]["id"]
+        try:
+            code, obj = self.call(
+                "POST", f"/nodes/{node_id}/engine", {"engine": "xray"}
+            )
+            self.assertEqual(code, 200, obj)
+            self.assertEqual(obj["node"]["engine"], "xray")
+            code, cfg = self.call("GET", "/nodes/config")
+            self.assertEqual(cfg["engine"], "xray")
+            code, cfg = self.call(
+                "GET", f"/nodes/config?node={nodes['nodes'][0]['name']}"
+            )
+            self.assertEqual(cfg["engine"], "xray")
+
+            # Same permanent token, same identity — one link now,
+            # because xray serves VLESS and nothing else.
+            code, text = self.fetch_sub(token)
+            self.assertEqual(code, 200)
+            links = self.decode_bundle(text)
+            self.assertEqual(len(links), 1)
+            vless = urlparse(links[0])
+            self.assertEqual(vless.scheme, "vless")
+            self.assertEqual(unquote(vless.username), creds["vless_uuid"])
+            self.assertEqual(vless.hostname, EDGE_HOST)
+            self.assertEqual(vless.port, EDGE_PORTS["vless"])
+
+            # Multi-format output follows the same engine set.
+            code, text = self.fetch_sub_fmt(token, "singbox")
+            self.assertEqual(code, 200)
+            client = json.loads(text)
+            types = {o["type"] for o in client["outbounds"]}
+            self.assertIn("vless", types)
+            self.assertNotIn("hysteria2", types)
+            self.assertNotIn("tuic", types)
+            vless_out = next(
+                o for o in client["outbounds"] if o["type"] == "vless"
+            )
+            self.assertEqual(vless_out["server"], EDGE_HOST)
+            self.assertEqual(vless_out["server_port"], EDGE_PORTS["vless"])
+            self.assertEqual(vless_out["uuid"], creds["vless_uuid"])
+
+            code, text = self.fetch_sub_fmt(token, "clash")
+            self.assertEqual(code, 200)
+            self.assertIn("type: vless", text)
+            self.assertIn(creds["vless_uuid"], text)
+            self.assertIn(EDGE_HOST, text)
+            self.assertNotIn("hysteria2", text)
+            self.assertNotIn("tuic", text)
+        finally:
+            # Restore the front engine whatever happened above: other
+            # tests share this core and expect three-link bundles.
+            self.call(
+                "POST", f"/nodes/{node_id}/engine", {"engine": "singbox"}
+            )
+        code, text = self.fetch_sub(token)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(self.decode_bundle(text)), 3)
+
+        code, events = self.call("GET", "/events")
+        kinds = [e["kind"] for e in events["events"]]
+        self.assertIn("node_engine_changed", kinds)
+
+    def test_stage6_formats_on_singbox_carry_all_protocols(self):
+        root = self.make_root("Root S6F")
+        creds = self.credentials_of(root["user"]["id"])
+        token = root["links"]["subscription"]
+
+        code, text = self.fetch_sub_fmt(token, "singbox")
+        self.assertEqual(code, 200)
+        client = json.loads(text)
+        types = {o["type"] for o in client["outbounds"]}
+        self.assertTrue({"vless", "hysteria2", "tuic"} <= types)
+        for outbound in client["outbounds"]:
+            if "server" in outbound:
+                # Only the edge endpoint, in every outbound.
+                self.assertEqual(outbound["server"], EDGE_HOST)
+        self.assertEqual(client["route"]["final"], "proxy")
+
+        code, text = self.fetch_sub_fmt(token, "clash")
+        self.assertEqual(code, 200)
+        self.assertNotIn("\t", text)
+        self.assertIn(creds["vless_uuid"], text)
+        self.assertIn(creds["tuic_uuid"], text)
+        self.assertIn(EDGE_HOST, text)
+        self.assertIn("MATCH,J4M", text)
+
+        code, _ = self.fetch_sub_fmt(token, "xml")
+        self.assertEqual(code, 400)
+
+    def test_stage6_engine_toggle_validation(self):
+        code, obj = self.call(
+            "POST", "/nodes/999999/engine", {"engine": "xray"}
+        )
+        self.assertEqual(code, 404)
+        code, nodes = self.call("GET", "/nodes")
+        if nodes["nodes"]:
+            node_id = nodes["nodes"][0]["id"]
+            code, obj = self.call(
+                "POST", f"/nodes/{node_id}/engine", {"engine": "openvpn"}
+            )
+            self.assertEqual(code, 400)
+            self.assertIn("error", obj)
+
+    def test_stage6_heartbeat_records_engine(self):
+        code, obj = self.call(
+            "POST",
+            "/nodes/heartbeat",
+            {"node": "s6-node", "engine": "xray"},
+        )
+        self.assertEqual(code, 200, obj)
+        code, obj = self.call("GET", "/events")
+        beats = [
+            e
+            for e in obj["events"]
+            if e["kind"] == "node_heartbeat"
+            and e["payload"].get("node") == "s6-node"
+        ]
+        self.assertTrue(beats)
+        self.assertEqual(beats[-1]["payload"].get("engine"), "xray")
 
     def test_unauthorized_is_rejected(self):
         req = urllib.request.Request(self.base + "/events", method="GET")

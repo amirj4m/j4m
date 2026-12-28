@@ -6,6 +6,7 @@ test credentials, generated for these tests only — never real secrets.
 Standard library only:  python3 -m unittest renderers.tests.test_renderers -v
 """
 
+import json
 import os
 import sys
 import unittest
@@ -18,8 +19,16 @@ sys.path.insert(
     ),
 )
 
-from renderers.model import EdgeEndpoint, RealityParams, UserAccess
+from renderers.clash import render_clash_yaml
+from renderers.model import (
+    ENGINE_PROTOCOLS,
+    EdgeEndpoint,
+    RealityParams,
+    UserAccess,
+)
+from renderers.singbox_client import render_singbox_client
 from renderers.singbox_links import render_bundle, render_links
+from renderers.xray_server import render_xray_server_config
 
 EDGE_HOST = "edge1.example.invalid"
 VLESS_UUID = "11111111-2222-3333-4444-555555555555"
@@ -117,6 +126,112 @@ class ShareLinkTest(unittest.TestCase):
         self.assertEqual(
             render_bundle(access).split("\n"), render_links(access)
         )
+
+
+class EngineProtocolSetsTest(unittest.TestCase):
+    def test_singbox_serves_all_three_xray_only_vless(self):
+        # The documented asymmetry: xray-core has no Hysteria2/TUIC.
+        self.assertEqual(
+            ENGINE_PROTOCOLS["singbox"], ("vless", "hysteria2", "tuic")
+        )
+        self.assertEqual(ENGINE_PROTOCOLS["xray"], ("vless",))
+
+
+class XrayServerRendererTest(unittest.TestCase):
+    def test_vless_reality_inbound_with_same_identities(self):
+        users = [
+            {"vless_uuid": VLESS_UUID, "hysteria2_password": HY2_PW,
+             "tuic_uuid": TUIC_UUID, "tuic_password": TUIC_PW},
+        ]
+        cfg = render_xray_server_config(
+            users,
+            {"vless_port": 10443, "hysteria2_port": 10443,
+             "tuic_port": 10843},
+            {"server_name": SNI, "short_id": TEST_SID},
+            "test-private-key-placeholder",
+        )
+        # One inbound only: xray serves no UDP legs.
+        self.assertEqual(len(cfg["inbounds"]), 1)
+        inbound = cfg["inbounds"][0]
+        self.assertEqual(inbound["protocol"], "vless")
+        self.assertEqual(inbound["port"], 10443)
+        clients = inbound["settings"]["clients"]
+        self.assertEqual([c["id"] for c in clients], [VLESS_UUID])
+        self.assertEqual(clients[0]["flow"], "xtls-rprx-vision")
+        reality = inbound["streamSettings"]["realitySettings"]
+        self.assertEqual(reality["privateKey"],
+                         "test-private-key-placeholder")
+        self.assertEqual(reality["shortIds"], [TEST_SID])
+        self.assertEqual(reality["serverNames"], [SNI])
+        self.assertEqual(reality["dest"], f"{SNI}:443")
+        # The UDP credentials are not xray's business and appear nowhere.
+        blob = json.dumps(cfg)
+        self.assertNotIn(HY2_PW, blob)
+        self.assertNotIn(TUIC_UUID, blob)
+
+
+class SingboxClientRendererTest(unittest.TestCase):
+    def test_complete_client_config_all_protocols(self):
+        cfg = render_singbox_client(make_access())
+        self.assertEqual(cfg["inbounds"][0]["type"], "mixed")
+        by_type = {
+            o["type"]: o for o in cfg["outbounds"] if o["type"] != "selector"
+        }
+        self.assertEqual(
+            set(by_type), {"vless", "hysteria2", "tuic", "direct"}
+        )
+        vless = by_type["vless"]
+        self.assertEqual(vless["server"], EDGE_HOST)
+        self.assertEqual(vless["server_port"], 443)
+        self.assertEqual(vless["uuid"], VLESS_UUID)
+        self.assertEqual(
+            vless["tls"]["reality"]["public_key"], TEST_PBK
+        )
+        selector = cfg["outbounds"][0]
+        self.assertEqual(selector["type"], "selector")
+        self.assertEqual(
+            set(selector["outbounds"]),
+            {"vless-out", "hysteria2-out", "tuic-out"},
+        )
+        self.assertEqual(cfg["route"]["final"], "proxy")
+        # Round-trips as JSON (what the core serves).
+        json.dumps(cfg)
+
+    def test_client_config_respects_engine_protocol_set(self):
+        cfg = render_singbox_client(make_access(protocols=("vless",)))
+        types = {o["type"] for o in cfg["outbounds"]}
+        self.assertNotIn("hysteria2", types)
+        self.assertNotIn("tuic", types)
+        self.assertIn("vless", types)
+
+
+class ClashRendererTest(unittest.TestCase):
+    def test_yaml_carries_edge_endpoint_and_credentials(self):
+        text = render_clash_yaml(make_access())
+        self.assertNotIn("\t", text)  # YAML forbids tabs
+        self.assertIn(f"server: {EDGE_HOST}", text)
+        self.assertIn(f"uuid: {VLESS_UUID}", text)
+        self.assertIn(f"uuid: {TUIC_UUID}", text)
+        self.assertIn(f"public-key: {TEST_PBK}", text)
+        self.assertIn(f"short-id: {TEST_SID}", text)
+        self.assertIn("type: vless", text)
+        self.assertIn("type: hysteria2", text)
+        self.assertIn("type: tuic", text)
+        self.assertIn("MATCH,J4M", text)
+        # Every line is a plausible YAML line: key, list item or blank.
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped:
+                self.assertTrue(
+                    stripped.startswith("-") or ":" in stripped,
+                    f"suspicious YAML line: {line!r}",
+                )
+
+    def test_yaml_respects_engine_protocol_set(self):
+        text = render_clash_yaml(make_access(protocols=("vless",)))
+        self.assertIn("type: vless", text)
+        self.assertNotIn("hysteria2", text)
+        self.assertNotIn("tuic", text)
 
 
 if __name__ == "__main__":

@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """J4M node agent.
 
-Runs on a node, next to the engine (sing-box). A node is a consumer,
+Runs on a node, next to the tunnel engine. A node is a consumer,
 never an owner of truth: every 30 seconds the agent asks the core for
-the node config (the active users' engine credentials plus the
-segment's deployment values), renders the sing-box server config
-locally, and restarts the engine only when the rendered config
-actually changed and passes `sing-box check`.
+the node config (the active users' engine credentials, the segment's
+deployment values, and the node's current ENGINE — stage 6), renders
+the server config for that engine locally, and restarts the engine
+only when the rendered config actually changed and passes that
+engine's own check (`sing-box check` / `xray run -test`).
+
+Engines (decision 4.8/4.9): sing-box is the front engine (VLESS +
+Hysteria2 + TUIC); xray-core is the hot spare (VLESS+REALITY only —
+the documented asymmetry). The toggle lives in the core
+(POST /nodes/{id}/engine); the agent just follows it. User identities
+are identical across engines, so a swap changes nothing client-side.
 
 Last-good law: if the core is unreachable or returns garbage, the
 agent changes nothing — the engine keeps serving the config it
-already runs. A core outage must never take a node down.
+already runs. A candidate config an engine's own check rejects is
+never installed. If a freshly swapped-in engine dies on startup, the
+agent rolls back to the previous engine and its last-good config
+(each engine keeps its own config file, so rollback is a restart,
+not a re-render). A core outage must never take a node down.
 
 Heartbeat: every 60 seconds the agent POSTs /nodes/heartbeat to the
-core, so the core (and later the panel) knows the node is alive.
+core — including the engine it is actually running — so the core
+(and later the panel) knows the node is alive and on which engine.
 
 Node-local secrets — the REALITY private key and the TLS key — are
 generated on the node and read from local files; they never travel.
@@ -25,8 +37,9 @@ Environment:
     J4M_CORE_URL            e.g. http://127.0.0.1:8787 (required)
     J4M_CORE_TOKEN          bearer token for the core API (required)
     J4M_NODE_NAME           heartbeat name (default: node-1)
-    J4M_NODE_STATE_DIR      rendered config, pidfile (default: ./node-state)
+    J4M_NODE_STATE_DIR      rendered configs, pidfiles (default: ./node-state)
     J4M_SINGBOX_BIN         sing-box binary (default: sing-box)
+    J4M_XRAY_BIN            xray binary (default: xray)
     J4M_REALITY_PRIVATE_KEY_FILE  file holding the REALITY private key
     J4M_TLS_CERT_FILE       TLS certificate for the Hysteria2/TUIC legs
     J4M_TLS_KEY_FILE        TLS private key for the Hysteria2/TUIC legs
@@ -41,19 +54,57 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+sys.path.insert(
+    0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+from renderers.xray_server import render_xray_server_config
 
 CORE_URL = os.environ.get("J4M_CORE_URL", "").rstrip("/")
 CORE_TOKEN = os.environ.get("J4M_CORE_TOKEN", "")
 NODE_NAME = os.environ.get("J4M_NODE_NAME", "node-1")
 STATE_DIR = os.environ.get("J4M_NODE_STATE_DIR", "./node-state")
 SINGBOX_BIN = os.environ.get("J4M_SINGBOX_BIN", "sing-box")
+XRAY_BIN = os.environ.get("J4M_XRAY_BIN", "xray")
 POLL_SECONDS = int(os.environ.get("J4M_NODE_POLL_SECONDS", "30"))
 
-CONFIG_PATH = os.path.join(STATE_DIR, "server.json")
-CANDIDATE_PATH = os.path.join(STATE_DIR, "server.candidate.json")
-PID_PATH = os.path.join(STATE_DIR, "singbox.pid")
-SINGBOX_LOG = os.path.join(STATE_DIR, "singbox.log")
+ENGINE_SINGBOX = "singbox"
+ENGINE_XRAY = "xray"
+KNOWN_ENGINES = (ENGINE_SINGBOX, ENGINE_XRAY)
+
+
+def engine_files(engine):
+    """Per-engine state files. sing-box keeps the historical names
+    (server.json / singbox.pid) that the deployment's stop.sh knows;
+    each engine having its OWN config file is what makes rollback a
+    plain restart of the previous engine."""
+    if engine == ENGINE_XRAY:
+        return {
+            "config": os.path.join(STATE_DIR, "xray.json"),
+            "candidate": os.path.join(STATE_DIR, "xray.candidate.json"),
+            "pid": os.path.join(STATE_DIR, "xray.pid"),
+            "log": os.path.join(STATE_DIR, "xray.log"),
+        }
+    return {
+        "config": os.path.join(STATE_DIR, "server.json"),
+        "candidate": os.path.join(STATE_DIR, "server.candidate.json"),
+        "pid": os.path.join(STATE_DIR, "singbox.pid"),
+        "log": os.path.join(STATE_DIR, "singbox.log"),
+    }
+
+
+def engine_check_cmd(engine, path):
+    if engine == ENGINE_XRAY:
+        return [XRAY_BIN, "run", "-test", "-c", path]
+    return [SINGBOX_BIN, "check", "-c", path]
+
+
+def engine_run_cmd(engine, path):
+    if engine == ENGINE_XRAY:
+        return [XRAY_BIN, "run", "-c", path]
+    return [SINGBOX_BIN, "run", "-c", path]
 
 
 def log(msg):
@@ -77,7 +128,7 @@ def core_request(method, path, body=None):
         return json.loads(resp.read())
 
 
-def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
+def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
     """Core node-config + node-local secrets -> sing-box server config.
 
     The engine binds the core's "listen" ports — the node's own doors.
@@ -147,76 +198,158 @@ def render_server_config(node_cfg, reality_private_key, tls_cert, tls_key):
     }
 
 
-class Engine:
-    """Owns the sing-box child process."""
+def render_for_engine(engine, node_cfg, reality_private_key, tls_cert, tls_key):
+    if engine == ENGINE_XRAY:
+        listen = node_cfg.get("listen") or node_cfg["edge"]
+        return render_xray_server_config(
+            node_cfg["users"], listen, node_cfg["reality"],
+            reality_private_key,
+        )
+    return render_singbox_config(
+        node_cfg, reality_private_key, tls_cert, tls_key
+    )
+
+
+def config_digest(engine, cfg):
+    blob = json.dumps({"engine": engine, "config": cfg}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def check_config(engine, path):
+    try:
+        result = subprocess.run(
+            engine_check_cmd(engine, path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except OSError as e:
+        return False, f"cannot run the {engine} checker: {e}"
+    return result.returncode == 0, (result.stderr or result.stdout).strip()
+
+
+class EngineProcess:
+    """Owns the child process of whichever engine is currently active."""
 
     def __init__(self):
+        self.name = None
         self.proc = None
-        self.config_hash = None
+        self.digest = None
 
-    def _alive(self):
+    def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, config_hash):
-        with open(SINGBOX_LOG, "ab") as logf:
-            self.proc = subprocess.Popen(
-                [SINGBOX_BIN, "run", "-c", CONFIG_PATH],
-                stdout=logf,
-                stderr=subprocess.STDOUT,
-            )
-        with open(PID_PATH, "w") as f:
-            f.write(str(self.proc.pid))
-        self.config_hash = config_hash
-        log(f"sing-box started (pid {self.proc.pid})")
+    def start(self, engine, digest):
+        """Start `engine` on its installed config file. Returns True
+        when the process was spawned (immediate-death detection is the
+        caller's job), False when the binary could not be run at all."""
+        files = engine_files(engine)
+        try:
+            with open(files["log"], "ab") as logf:
+                proc = subprocess.Popen(
+                    engine_run_cmd(engine, files["config"]),
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                )
+        except OSError as e:
+            log(f"cannot start {engine}: {e}")
+            return False
+        self.name = engine
+        self.proc = proc
+        self.digest = digest
+        with open(files["pid"], "w") as f:
+            f.write(str(proc.pid))
+        log(f"{engine} started (pid {proc.pid})")
+        return True
 
     def stop(self):
-        if self._alive():
+        if self.alive():
             self.proc.terminate()
             try:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
-            log("sing-box stopped")
+            log(f"{self.name} stopped")
         self.proc = None
-        self.config_hash = None
-
-    def ensure_running(self, config_hash):
-        if not self._alive():
-            if self.proc is not None:
-                log("sing-box had exited; restarting on last-good config")
-            self.start(config_hash)
+        self.name = None
+        self.digest = None
 
 
-def config_digest(cfg):
-    blob = json.dumps(cfg, sort_keys=True).encode()
-    return hashlib.sha256(blob).hexdigest()
+def try_install(manager, engine, cfg, digest):
+    """Validate and install a candidate config, swapping engines if
+    needed. On any failure the currently running engine (if any) is
+    left serving its last-good config; a new engine that dies on
+    startup rolls back to the previous engine."""
+    files = engine_files(engine)
+    with open(files["candidate"], "w") as f:
+        json.dump(cfg, f, indent=2)
+    ok, why = check_config(engine, files["candidate"])
+    if not ok:
+        # Never install a config the engine itself rejects; the
+        # running one (if any) is untouched.
+        log(f"candidate {engine} config REJECTED by its check: {why}")
+        return False
+    # Keep the outgoing config as this engine's last-good, so a
+    # rollback restarts what actually ran, not what replaced it.
+    if os.path.exists(files["config"]):
+        with open(files["config"], "rb") as src, open(
+            files["config"] + ".lastgood", "wb"
+        ) as dst:
+            dst.write(src.read())
+    os.replace(files["candidate"], files["config"])
+
+    previous = None
+    if manager.name is not None:
+        previous = (manager.name, manager.digest)
+    if manager.alive() or manager.proc is not None:
+        manager.stop()
+    if not manager.start(engine, digest):
+        _rollback(manager, previous)
+        return False
+    # Give the new engine a moment to die loudly if it is going to.
+    time.sleep(1.5)
+    if not manager.alive():
+        log(f"{engine} died immediately after start; rolling back")
+        manager.stop()
+        _rollback(manager, previous)
+        return False
+    log(f"now serving on {engine}")
+    return True
 
 
-def check_config(path):
-    result = subprocess.run(
-        [SINGBOX_BIN, "check", "-c", path],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    return result.returncode == 0, (result.stderr or result.stdout).strip()
-
-
-def kill_stale_engine():
-    """If a previous agent left a sing-box behind, adopt order by
-    stopping it: this agent is the only manager of the engine."""
-    try:
-        with open(PID_PATH) as f:
-            pid = int(f.read().strip())
-    except (OSError, ValueError):
+def _rollback(manager, previous):
+    if previous is None:
+        log("no previous engine to roll back to; node is down")
         return
-    try:
-        os.kill(pid, signal.SIGTERM)
-        log(f"stopped stale sing-box (pid {pid}) from a previous agent run")
-        time.sleep(1)
-    except OSError:
-        pass
+    name, digest = previous
+    files = engine_files(name)
+    lastgood = files["config"] + ".lastgood"
+    if os.path.exists(lastgood):
+        with open(lastgood, "rb") as src, open(files["config"], "wb") as dst:
+            dst.write(src.read())
+    if not os.path.exists(files["config"]):
+        log(f"no installed config for previous engine {name}; cannot roll back")
+        return
+    if manager.start(name, digest):
+        log(f"rolled back to {name} on its last-good config")
+
+
+def kill_stale_engines():
+    """If a previous agent left an engine behind, adopt order by
+    stopping it: this agent is the only manager of the engines."""
+    for engine in KNOWN_ENGINES:
+        try:
+            with open(engine_files(engine)["pid"]) as f:
+                pid = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            log(f"stopped stale {engine} (pid {pid}) from a previous agent run")
+            time.sleep(1)
+        except OSError:
+            pass
 
 
 def main():
@@ -232,12 +365,12 @@ def main():
     if not tls_cert or not tls_key:
         raise SystemExit("J4M_TLS_CERT_FILE and J4M_TLS_KEY_FILE are required")
 
-    kill_stale_engine()
-    engine = Engine()
+    kill_stale_engines()
+    manager = EngineProcess()
 
     def shutdown(signum, frame):
         log(f"signal {signum}; shutting down")
-        engine.stop()
+        manager.stop()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, shutdown)
@@ -247,42 +380,42 @@ def main():
     tick = 0
     while True:
         # Heartbeat every other tick: with the default 30s poll that is
-        # one beat per minute.
+        # one beat per minute. It reports the engine actually running.
         if tick % 2 == 0:
+            body = {"node": NODE_NAME}
+            if manager.name:
+                body["engine"] = manager.name
             try:
-                core_request("POST", "/nodes/heartbeat", {"node": NODE_NAME})
+                core_request("POST", "/nodes/heartbeat", body)
             except (urllib.error.URLError, OSError) as e:
                 log(f"heartbeat failed (core unreachable?): {e}")
         try:
-            node_cfg = core_request("GET", "/nodes/config")
+            node_cfg = core_request(
+                "GET",
+                "/nodes/config?node=" + urllib.parse.quote(NODE_NAME),
+            )
         except (urllib.error.URLError, OSError) as e:
             # Last-good law: change nothing, keep serving.
             log(f"core fetch failed; keeping last-good config: {e}")
             node_cfg = None
         if node_cfg is not None:
-            if not node_cfg.get("users"):
+            engine = node_cfg.get("engine") or ENGINE_SINGBOX
+            if engine not in KNOWN_ENGINES:
+                # Garbage from the core must never take the node down.
+                log(f"core named an unknown engine {engine!r}; keeping last-good")
+            elif not node_cfg.get("users"):
                 log("core reports no active users yet; engine stays down")
             else:
-                cfg = render_server_config(
-                    node_cfg, reality_private_key, tls_cert, tls_key
+                cfg = render_for_engine(
+                    engine, node_cfg, reality_private_key, tls_cert, tls_key
                 )
-                digest = config_digest(cfg)
-                if digest != engine.config_hash or not engine._alive():
-                    with open(CANDIDATE_PATH, "w") as f:
-                        json.dump(cfg, f, indent=2)
-                    ok, why = check_config(CANDIDATE_PATH)
-                    if not ok:
-                        # Never install a config the engine rejects;
-                        # the running one (if any) is untouched.
-                        log(f"candidate config REJECTED by sing-box check: {why}")
-                    else:
-                        os.replace(CANDIDATE_PATH, CONFIG_PATH)
-                        if engine._alive():
-                            engine.stop()
-                        engine.start(digest)
-                        log("new config installed and engine restarted")
+                digest = config_digest(engine, cfg)
+                if manager.name == engine and manager.digest == digest:
+                    if not manager.alive():
+                        log(f"{engine} had exited; restarting on last-good config")
+                        manager.start(engine, digest)
                 else:
-                    engine.ensure_running(digest)
+                    try_install(manager, engine, cfg, digest)
         tick += 1
         time.sleep(POLL_SECONDS)
 

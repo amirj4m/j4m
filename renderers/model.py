@@ -18,6 +18,24 @@ PROTOCOL_HYSTERIA2 = "hysteria2"
 PROTOCOL_TUIC = "tuic"
 ALL_PROTOCOLS = (PROTOCOL_VLESS, PROTOCOL_HYSTERIA2, PROTOCOL_TUIC)
 
+# Engine protocol sets (stage 6). The core is engine-independent, but
+# the engines are not protocol-identical: sing-box serves all three of
+# our protocols, while xray-core serves VLESS+REALITY only — it has no
+# Hysteria2 and no TUIC. That asymmetry is exactly why sing-box is the
+# front engine and xray the hot spare (decisions 4.8/4.9): VLESS is
+# served by both, so toggling engines never leaves a user with nothing
+# — but a node running xray serves a one-link subscription until it
+# toggles back. A subscription is always rendered from the CURRENT
+# engine's set, never from a wish list.
+ENGINE_SINGBOX = "singbox"
+ENGINE_XRAY = "xray"
+DEFAULT_ENGINE = ENGINE_SINGBOX
+ENGINE_PROTOCOLS = {
+    ENGINE_SINGBOX: ALL_PROTOCOLS,
+    ENGINE_XRAY: (PROTOCOL_VLESS,),
+}
+ENGINES = tuple(ENGINE_PROTOCOLS)
+
 
 @dataclass(frozen=True)
 class RealityParams:

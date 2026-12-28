@@ -67,9 +67,35 @@ Node-facing routes (used by node_agent, stage 3):
                             — it is generated on the node and never
                             leaves it; the core only holds the public
                             half (for client links).
-    POST /nodes/heartbeat   {"node": "<name>"} — recorded as an event;
-                            the panel (stage 7) will read liveness from
-                            these.
+    POST /nodes/heartbeat   {"node": "<name>", "engine": "<engine>"}
+                            — recorded as an event; the panel (stage 7)
+                            will read liveness from these.
+
+Engine toggle (stage 6):
+
+    POST /nodes/{id}/engine  {"engine": "singbox"|"xray"} — set the
+                            node's engine. The core itself is
+                            engine-independent: this one field is all
+                            that changes. The node agent renders for
+                            the named engine, validates with that
+                            engine's own check, and swaps processes;
+                            user links, tokens and credentials never
+                            change. /nodes/config reports the node's
+                            engine, and subscriptions are rendered
+                            from the active node's engine protocol set
+                            (sing-box: vless+hysteria2+tuic; xray:
+                            vless only — see renderers.model).
+
+Subscription formats (stage 6):
+
+    GET  /sub/{token}                  the default share-link bundle,
+                            base64-encoded (what most apps import).
+    GET  /sub/{token}?format=singbox   a complete sing-box client JSON.
+    GET  /sub/{token}?format=clash     a mihomo/Clash YAML profile.
+                            One permanent link, every standard app:
+                            all formats render from the same neutral
+                            model, contain only the edge endpoint, and
+                            carry only the current engine's protocols.
 """
 
 import base64
@@ -82,11 +108,21 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
-from renderers.model import EdgeEndpoint, RealityParams, UserAccess
+from renderers.clash import render_clash_yaml
+from renderers.model import (
+    DEFAULT_ENGINE,
+    ENGINE_PROTOCOLS,
+    ENGINES,
+    EdgeEndpoint,
+    RealityParams,
+    UserAccess,
+)
+from renderers.singbox_client import render_singbox_client_json
 from renderers.singbox_links import render_bundle
 
 SUBSCRIPTION_LABEL = "J4M"
@@ -124,7 +160,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     segment_id INTEGER REFERENCES segments(id),
-    status TEXT NOT NULL DEFAULT 'active'
+    status TEXT NOT NULL DEFAULT 'active',
+    engine TEXT NOT NULL DEFAULT 'singbox'
 );
 CREATE TABLE IF NOT EXISTS edges (
     id INTEGER PRIMARY KEY,
@@ -235,6 +272,16 @@ class Core:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_id"
             " ON users(telegram_id)"
         )
+        # Stage 6 added nodes.engine (the per-node engine toggle).
+        node_cols = [
+            r["name"]
+            for r in self.db.execute("PRAGMA table_info(nodes)")
+        ]
+        if "engine" not in node_cols:
+            self.db.execute(
+                "ALTER TABLE nodes ADD COLUMN engine TEXT NOT NULL"
+                " DEFAULT 'singbox'"
+            )
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -431,13 +478,32 @@ class Core:
                 },
             }
 
-    def get_subscription(self, token):
-        """Serve one user's config bundle for a live subscription token.
+    def _active_engine(self):
+        """The engine whose protocol set subscriptions render from:
+        the first active node's engine. With no node registered yet
+        (a fresh core), the default engine — sing-box, the front
+        engine — applies. Caller must hold the lock.
+        """
+        row = self.db.execute(
+            "SELECT engine FROM nodes WHERE status = 'active'"
+            " ORDER BY id LIMIT 1"
+        ).fetchone()
+        if row is not None and row["engine"] in ENGINE_PROTOCOLS:
+            return row["engine"]
+        return DEFAULT_ENGINE
 
-        Returns (200, base64_text) or (404, None). The token itself is
-        the credential (that is how subscription links work in every
+    def get_subscription(self, token, fmt="bundle"):
+        """Serve one user's config for a live subscription token, in
+        the requested format ("bundle", "singbox" or "clash").
+
+        Returns (200, text) or (404, None). The token itself is the
+        credential (that is how subscription links work in every
         client app), so this is the one route without bearer auth.
         A revoked or unknown token serves nothing.
+
+        The access model carries only the CURRENT engine's protocol
+        set (stage 6): on sing-box that is all three protocols; on
+        xray it is VLESS alone, because xray serves nothing else.
         """
         with self.lock:
             row = self.db.execute(
@@ -459,7 +525,12 @@ class Core:
                 tuic_password=creds["tuic_password"],
                 edge=self.edge,
                 reality=self.reality,
+                protocols=ENGINE_PROTOCOLS[self._active_engine()],
             )
+            if fmt == "singbox":
+                return 200, render_singbox_client_json(access)
+            if fmt == "clash":
+                return 200, render_clash_yaml(access)
             bundle = render_bundle(access)
             return 200, base64.b64encode(bundle.encode()).decode()
 
@@ -507,13 +578,18 @@ class Core:
         return self._reset(user_id, "invites", "owner_id", "invite_reset")
 
     # -- node-facing operations ---------------------------------------
-    def node_config(self):
+    def node_config(self, node_name=None):
         """Everything a node agent needs to render its server config.
 
         Users come from the credentials table (the engine identities);
         deployment values come from this process's environment — the
         same values the subscription links are rendered from, so the
         server side and the client side can never drift apart.
+
+        The "engine" field names the node's current engine (stage 6):
+        resolved from the node row matching node_name when given, else
+        the active engine. The agent renders and validates for exactly
+        that engine.
         """
         with self.lock:
             rows = self.db.execute(
@@ -522,7 +598,18 @@ class Core:
                 " JOIN users u ON u.id = c.user_id"
                 " WHERE u.status = 'active' ORDER BY c.user_id"
             ).fetchall()
+            engine = None
+            if node_name:
+                nrow = self.db.execute(
+                    "SELECT engine FROM nodes WHERE name = ?",
+                    (node_name,),
+                ).fetchone()
+                if nrow is not None and nrow["engine"] in ENGINE_PROTOCOLS:
+                    engine = nrow["engine"]
+            if engine is None:
+                engine = self._active_engine()
             return 200, {
+                "engine": engine,
                 "edge": {
                     "host": self.edge.host,
                     "vless_port": self.edge.vless_port,
@@ -593,9 +680,40 @@ class Core:
             ).fetchall()
             return 200, {"edges": [dict(r) for r in rows]}
 
-    def node_heartbeat(self, node_name):
+    def set_node_engine(self, node_id, engine):
+        """The engine toggle (stage 6). One field on the node row —
+        the core stores no engine-specific state anywhere else, which
+        is the whole point of the engine-independent design."""
         with self.lock:
-            self._event("node_heartbeat", {"node": node_name})
+            if engine not in ENGINES:
+                return 400, {
+                    "error": f"engine must be one of {list(ENGINES)}"
+                }
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such node"}
+            self.db.execute(
+                "UPDATE nodes SET engine = ? WHERE id = ?",
+                (engine, node_id),
+            )
+            self._event(
+                "node_engine_changed",
+                {"node_id": node_id, "engine": engine},
+            )
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            return 200, {"node": dict(row)}
+
+    def node_heartbeat(self, node_name, engine=None):
+        with self.lock:
+            payload = {"node": node_name}
+            if engine:
+                payload["engine"] = engine
+            self._event("node_heartbeat", payload)
             self.db.commit()
             return 200, {"ok": True, "node": node_name}
 
@@ -636,10 +754,10 @@ def make_handler(core, api_tokens):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_text(self, code, text):
+        def _send_text(self, code, text, content_type="text/plain; charset=utf-8"):
             body = text.encode()
             self.send_response(code)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -656,15 +774,29 @@ def make_handler(core, api_tokens):
             except json.JSONDecodeError:
                 return None
 
+        # Subscription formats and their content types (stage 6).
+        SUB_FORMATS = {
+            "bundle": "text/plain; charset=utf-8",
+            "singbox": "application/json",
+            "clash": "text/yaml; charset=utf-8",
+        }
+
         def do_GET(self):
-            if self.path == "/health":
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            if parsed.path == "/health":
                 return self._send(200, {"ok": True})
-            parts = [p for p in self.path.split("/") if p]
+            parts = [p for p in parsed.path.split("/") if p]
             if len(parts) == 2 and parts[0] == "sub":
                 # Subscription fetch: the token is the credential.
-                code, payload = core.get_subscription(parts[1])
+                fmt = query.get("format", ["bundle"])[0]
+                if fmt not in self.SUB_FORMATS:
+                    return self._send(400, {"error": "unknown format"})
+                code, payload = core.get_subscription(parts[1], fmt)
                 if code == 200:
-                    return self._send_text(200, payload)
+                    return self._send_text(
+                        200, payload, self.SUB_FORMATS[fmt]
+                    )
                 return self._send(404, {"error": "not found"})
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
@@ -672,7 +804,7 @@ def make_handler(core, api_tokens):
                 code, obj = core.list_events()
                 return self._send(code, obj)
             if parts == ["nodes", "config"]:
-                code, obj = core.node_config()
+                code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
             if parts == ["nodes"]:
                 code, obj = core.list_nodes()
@@ -707,13 +839,26 @@ def make_handler(core, api_tokens):
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "invalid json"})
-            if self.path == "/admin/roots":
+            path = urlparse(self.path).path
+            parts = [p for p in path.split("/") if p]
+            if (
+                len(parts) == 3
+                and parts[0] == "nodes"
+                and parts[1].isdigit()
+                and parts[2] == "engine"
+            ):
+                engine = body.get("engine")
+                if not isinstance(engine, str):
+                    return self._send(400, {"error": "engine required"})
+                code, obj = core.set_node_engine(int(parts[1]), engine)
+                return self._send(code, obj)
+            if path == "/admin/roots":
                 name = body.get("display_name")
                 if not name:
                     return self._send(400, {"error": "display_name required"})
                 code, obj = core.create_root(name)
                 return self._send(code, obj)
-            if self.path == "/register":
+            if path == "/register":
                 token = body.get("invite_token")
                 name = body.get("display_name")
                 if not token or not name:
@@ -722,7 +867,7 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.register(token, name)
                 return self._send(code, obj)
-            if self.path == "/telegram/register":
+            if path == "/telegram/register":
                 token = body.get("invite_token")
                 telegram_id = body.get("telegram_id")
                 name = body.get("display_name")
@@ -741,7 +886,7 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.telegram_register(token, telegram_id, name)
                 return self._send(code, obj)
-            if self.path == "/admin/nodes":
+            if path == "/admin/nodes":
                 name = body.get("name")
                 if not name:
                     return self._send(400, {"error": "name required"})
@@ -752,7 +897,7 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.create_node(name, segment_id)
                 return self._send(code, obj)
-            if self.path == "/admin/edges":
+            if path == "/admin/edges":
                 node_id = body.get("node_id")
                 address = body.get("address")
                 if not isinstance(node_id, int) or not address:
@@ -761,17 +906,22 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.register_edge(node_id, address)
                 return self._send(code, obj)
-            if self.path == "/nodes/heartbeat":
+            if path == "/nodes/heartbeat":
                 name = body.get("node")
                 if not name:
                     return self._send(400, {"error": "node required"})
-                code, obj = core.node_heartbeat(name)
+                engine = body.get("engine")
+                if engine is not None and not isinstance(engine, str):
+                    return self._send(
+                        400, {"error": "engine must be a string"}
+                    )
+                code, obj = core.node_heartbeat(name, engine)
                 return self._send(code, obj)
-            if self.path in ("/subscriptions/reset", "/invites/reset"):
+            if path in ("/subscriptions/reset", "/invites/reset"):
                 user_id = body.get("user_id")
                 if not isinstance(user_id, int):
                     return self._send(400, {"error": "user_id required"})
-                if self.path == "/subscriptions/reset":
+                if path == "/subscriptions/reset":
                     code, obj = core.reset_subscription(user_id)
                 else:
                     code, obj = core.reset_invite(user_id)
