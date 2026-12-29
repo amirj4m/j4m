@@ -7,9 +7,9 @@
 *.sqlite3
 __pycache__/
 *.pyc
-# The eye's build products: the generated BuildConfig carries the
-# eye token (build-secrets.env itself is covered by *.env above),
-# and a keystore must never be committed either.
+# The eye's build products stay out (build-secrets.env itself is
+# covered by *.env above), and a keystore must never be committed
+# either.
 eye/gen/
 eye/build/
 *.jks

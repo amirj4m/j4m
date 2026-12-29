@@ -30,7 +30,11 @@ Issuance law (from the design, not negotiable in code):
     new in no way. It exists because a subscription update travels
     the edge address it hangs off; when that edge dies for the
     user, the update dies with it, and the chat is the one road
-    an edge outage cannot close.
+    an edge outage cannot close. The same spirit carries the eye
+    token (stage 9, public eye release): the published eye app
+    holds no token, so a registered user fetches it here — one tap
+    on «توکن اپ چشم» — and pastes it into the app once. Strangers
+    get nothing; the core re-checks the binding before answering.
   * At issuance the bot shows the red anti-sharing warning: the
     config is for one person's own devices, under a simultaneous-use
     ceiling; breaching the ceiling revokes that config. Sharing the
@@ -144,6 +148,25 @@ FRESH_FAILED_TEXT = (
     "کمی بعد دوباره تلاش کن"
 )
 
+# The eye token handout (stage 9, public eye release): the public
+# eye app ships with no token inside it — a token printed in a
+# published APK would be a published token. Its owner, a registered
+# user, fetches the token here in one tap and pastes it into the
+# app once; the app keeps it on the phone from then on. The token
+# rides in its own message so Telegram's copy affordance is one tap
+# on exactly the credential and nothing else.
+EYE_TOKEN_GUIDE_TEXT = (
+    "👁 توکن اپ چشم\n"
+    "📌 این توکن رو کپی کن و توی اپ «بررسی اتصال» بچسبون — "
+    "فقط یه بار لازمه، اپ نگهش می‌داره\n"
+    "🤫 این توکن مال کاربرای J4Mـه؛ منتشرش نکن"
+)
+
+EYE_TOKEN_FAILED_TEXT = (
+    "❌ الان توکن اپ چشم در دسترس نیست\n"
+    "کمی بعد دوباره تلاش کن"
+)
+
 # Edge labels: the bot names each subscription address by the
 # edge's city — the first word of its registered name — in Persian
 # where we know it, the raw name where we don't.
@@ -241,6 +264,7 @@ def menu_keyboard():
         "inline_keyboard": [
             [{"text": "🔗 کانفیگ من", "callback_data": "sub"}],
             [{"text": "📥 دریافت کانفیگ تازه", "callback_data": "fresh"}],
+            [{"text": "👁 توکن اپ چشم", "callback_data": "eye_token"}],
             [{"text": "💌 لینک دعوت من", "callback_data": "invite"}],
             [{"text": "🔄 ریست کانفیگ", "callback_data": "reset_sub"}],
             [
@@ -316,6 +340,19 @@ class CoreClient:
         )
         if code == 200:
             return obj
+        return None
+
+    def telegram_eye_token(self, telegram_id):
+        """The Iran eye's shared token for a bound account, or
+        None — the core answers 404 for an unbound account and
+        this client flattens every non-200 to None, so a stranger
+        and a core hiccup look the same to the caller and neither
+        leaks anything."""
+        code, obj = self._call(
+            "GET", f"/telegram/users/{telegram_id}/eye-token"
+        )
+        if code == 200:
+            return obj.get("eye_token")
         return None
 
     def telegram_register(self, invite_token, telegram_id, display_name):
@@ -597,6 +634,20 @@ class Bot:
             lines.append(self.subscription_url(token))
         return self.tg.send_message(chat_id, "\n".join(lines))
 
+    def _send_eye_token(self, chat_id, telegram_id):
+        """The eye token handout (stage 9, public eye release):
+        one tap in the menu, the token in the chat. The guidance
+        rides first, the token follows alone in its own message —
+        one tap copies exactly the credential. Only bound users
+        reach this handler at all (the callback dispatcher sends
+        strangers back to the front-door question), and the core
+        re-checks the binding on its side before answering."""
+        token = self.core.telegram_eye_token(telegram_id)
+        if not token:
+            return self.tg.send_message(chat_id, EYE_TOKEN_FAILED_TEXT)
+        self.tg.send_message(chat_id, EYE_TOKEN_GUIDE_TEXT)
+        return self.tg.send_message(chat_id, token)
+
     # -- callbacks ---------------------------------------------------------
     def _handle_callback(self, query):
         self.tg.answer_callback(query["id"])
@@ -630,6 +681,8 @@ class Bot:
             )
         if data == "fresh":
             return self._send_fresh_configs(chat_id, telegram_id)
+        if data == "eye_token":
+            return self._send_eye_token(chat_id, telegram_id)
         if data == "invite":
             return self.tg.send_message(
                 chat_id,

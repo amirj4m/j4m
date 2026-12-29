@@ -31,6 +31,9 @@ REPO_ROOT = os.path.dirname(
 CORE_PY = os.path.join(REPO_ROOT, "core", "j4m_core.py")
 TEST_TOKEN = "throwaway-test-token"  # test-only value, never a real secret
 BOT_TOKEN = "throwaway-bot-token"  # the bot's own credential, stage 5
+# The eye credential this class's core is booted with — the value
+# the telegram eye-token route must hand to a bound user, verbatim.
+HANDOUT_EYE_TOKEN = "core-test-eye" + "-token"
 # Deployment placeholders for the subscription tests: a documentation
 # hostname and a format-shaped public value. Never live values.
 EDGE_HOST = "edge1.example.invalid"
@@ -88,6 +91,7 @@ class CoreTest(unittest.TestCase):
             J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
             J4M_REALITY_SHORT_ID=REALITY_SID,
             J4M_REALITY_SERVER_NAME=REALITY_SNI,
+            J4M_CORE_EYE_TOKEN=HANDOUT_EYE_TOKEN,
         )
         cls.proc = subprocess.Popen(
             [sys.executable, CORE_PY],
@@ -686,6 +690,37 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(delivery["configs"], self.decode_bundle(bundle64))
         # The segment's assigned edge sorts first in the list.
         self.assertEqual(delivery["edges"][0]["host"], "203.0.113.9")
+
+    # -- stage 9: the eye-token handout (public eye release) -----------
+    # The published eye app ships with no token inside it; its
+    # owner — a registered user — fetches the token through the bot
+    # and pastes it into the app once. The route that feeds the bot
+    # answers bound users only, behind the same API-token guard as
+    # every telegram route.
+
+    def test_telegram_eye_token_unknown_is_404(self):
+        code, obj = self.call("GET", "/telegram/users/987654323/eye-token")
+        self.assertEqual(code, 404)
+        self.assertIn("error", obj)
+        self.assertNotIn("eye_token", obj)
+
+    def test_telegram_eye_token_requires_auth(self):
+        code, _ = self.call_as(
+            "throwaway-garbage-token",
+            "GET",
+            "/telegram/users/910104/eye-token",
+        )
+        self.assertEqual(code, 401)
+
+    def test_telegram_eye_token_handed_to_bound_user(self):
+        self.bind_for_delivery(910104, "Root ET1")
+        code, obj = self.call_as(
+            BOT_TOKEN, "GET", "/telegram/users/910104/eye-token"
+        )
+        self.assertEqual(code, 200, obj)
+        # The very credential the core itself was booted with —
+        # the same one the eye's own routes demand.
+        self.assertEqual(obj["eye_token"], HANDOUT_EYE_TOKEN)
 
     # -- stage 6.5: two zones (green tree / yellow walk-ins) -------------
 

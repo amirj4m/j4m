@@ -30,6 +30,9 @@ BOT_PY = os.path.join(REPO_ROOT, "bot", "j4m_bot.py")
 MAIN_TOKEN = "throwaway-main-token"  # test-only values, never real
 BOT_CORE_TOKEN = "throwaway-bot-token"
 BOT_USERNAME = "j4m_test_bot"
+# The eye credential the test core is booted with; the handout
+# tests assert the bot delivers exactly this value to a bound user.
+EYE_TOKEN_VALUE = "bot-test-eye-token"
 SUB_BASE = "http://sub.example.invalid"
 ADMIN_TID = 424242
 
@@ -85,6 +88,7 @@ class BotTest(unittest.TestCase):
             J4M_CORE_DB=os.path.join(cls.tmp.name, "test-core.db"),
             J4M_CORE_PORT=str(cls.port),
             J4M_EDGE_HOST="edge1.example.invalid",
+            J4M_CORE_EYE_TOKEN=EYE_TOKEN_VALUE,
             J4M_REALITY_PUBLIC_KEY=(
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             ),
@@ -547,6 +551,38 @@ class BotTest(unittest.TestCase):
         self.assertNotIn("vless://", text)
         self.assertNotIn("/sub/", text)
         self.assertIsNone(self.bot.core.telegram_state(3004))
+
+    # -- stage 9: the eye token handout (public eye release) --------
+    # The published eye app ships tokenless; a registered user
+    # fetches the token here in one tap and pastes it into the app
+    # once. A stranger gets the front-door question and no token.
+
+    def test_menu_carries_eye_token_button(self):
+        root = self.make_root("Root ET0")
+        self.register_via_bot(3101, root["links"]["invite"])
+        self.assertIn("eye_token", self.button_datas())
+
+    def test_eye_token_handed_to_registered_user(self):
+        root = self.make_root("Root ET1")
+        self.register_via_bot(3102, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.cb(3102, "eye_token"))
+        text = self.transport.all_text()
+        # The guidance, then the very token the test core was
+        # booted with — alone in its own message, ready to copy.
+        self.assertIn("توکن اپ چشم", text)
+        self.assertIn(
+            EYE_TOKEN_VALUE, self.transport.texts()
+        )
+
+    def test_eye_token_refused_for_stranger(self):
+        self.bot.handle_update(self.msg(3103, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(3103, "eye_token"))
+        text = self.transport.all_text()
+        self.assertIn("از طرف کسی معرفی شدی؟", text)
+        self.assertNotIn(EYE_TOKEN_VALUE, text)
+        self.assertIsNone(self.bot.core.telegram_state(3103))
 
     # -- the official channel introduction ----------------------------
 
