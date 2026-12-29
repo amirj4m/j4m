@@ -37,6 +37,10 @@ def render_xray_server_config(users, listen, reality, reality_private_key):
                     "clients": [
                         {
                             "id": u["vless_uuid"],
+                            # xray's per-user key is the email;
+                            # the user code, never a real address
+                            # or name (same rule as sing-box).
+                            "email": u["user_code"],
                             "flow": "xtls-rprx-vision",
                         }
                         for u in users
