@@ -163,6 +163,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(
@@ -277,6 +278,31 @@ def now():
     return time.time()
 
 
+#: The engine update watchman (stage 7; the owner's decision of
+#: 26 Dec 2026 puts it inside the panel's world, not in a hidden
+#: cron): these are the GitHub repos whose releases matter — a new
+#: sing-box or xray release can carry a REALITY fix the fleet needs.
+ENGINE_REPOS = {
+    "singbox": "SagerNet/sing-box",
+    "xray": "XTLS/Xray-core",
+}
+
+
+def fetch_latest_release(repo):
+    """The newest release of a GitHub repo as
+    {"tag": ..., "url": ...}. Raises on any failure; the caller
+    records the failure instead of crashing."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "j4m-core-watchman"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read())
+    return {"tag": str(data.get("tag_name", "")).lstrip("v"),
+            "url": data.get("html_url", "")}
+
+
 def new_token():
     return secrets.token_hex(16)
 
@@ -294,8 +320,13 @@ class Core:
     """Owns the database. Every mutation goes through here, under one
     lock, so the single-writer law holds even with a threading server."""
 
-    def __init__(self, db_path):
+    def __init__(self, db_path, release_fetcher=None):
         self.lock = threading.Lock()
+        # The update watchman's one outside contact: fetch the latest
+        # release of an engine's GitHub repo. Injectable so tests
+        # never touch the network.
+        self._release_fetcher = release_fetcher or fetch_latest_release
+        self._updates = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -1035,11 +1066,14 @@ class Core:
             ).fetchone()
             return 200, {"node": dict(row)}
 
-    def node_heartbeat(self, node_name, engine=None):
+    def node_heartbeat(self, node_name, engine=None,
+                       engine_version=None):
         with self.lock:
             payload = {"node": node_name}
             if engine:
                 payload["engine"] = engine
+            if engine_version:
+                payload["engine_version"] = engine_version
             self._event("node_heartbeat", payload)
             self.db.commit()
             return 200, {"ok": True, "node": node_name}
@@ -1208,6 +1242,81 @@ class Core:
                 " created_at FROM users ORDER BY id"
             ).fetchall()
             return 200, {"users": [dict(r) for r in rows]}
+
+    def check_updates(self):
+        """One watchman pass: ask GitHub for the newest release of
+        each engine and remember the answer. A failed fetch is
+        recorded as an error on that engine, never raised — the
+        panel must be able to show 'the check itself failed'."""
+        results = {}
+        for engine, repo in ENGINE_REPOS.items():
+            try:
+                rel = self._release_fetcher(repo)
+                results[engine] = {
+                    "latest": rel.get("tag", ""),
+                    "url": rel.get("url", ""),
+                    "checked_at": now(),
+                    "error": None,
+                }
+            except Exception as e:  # network, JSON, rate limit...
+                results[engine] = {
+                    "latest": None,
+                    "url": "",
+                    "checked_at": now(),
+                    "error": str(e)[:200],
+                }
+        with self.lock:
+            self._updates = results
+            self._event("update_check", {
+                e: (r["latest"] if r["error"] is None else "error")
+                for e, r in results.items()
+            })
+            self.db.commit()
+        return 200, self._updates_view()
+
+    def _updates_view(self):
+        """Watchman state joined with what the fleet actually runs:
+        each node's latest heartbeat carries its engine and version.
+        Caller does not need the lock for the heartbeat scan (it
+        takes it itself); keep calls outside other locked sections.
+        """
+        with self.lock:
+            running = {}
+            for r in self.db.execute(
+                "SELECT payload FROM events"
+                " WHERE kind = 'node_heartbeat' ORDER BY ts DESC"
+                " LIMIT 500"
+            ).fetchall():
+                p = json.loads(r["payload"])
+                name = p.get("node")
+                if name is not None and name not in running:
+                    running[name] = {
+                        "engine": p.get("engine"),
+                        "version": p.get("engine_version"),
+                    }
+            updates = dict(self._updates)
+        engines = {}
+        for engine in ENGINE_REPOS:
+            info = updates.get(engine) or {
+                "latest": None, "url": "", "checked_at": None,
+                "error": None,
+            }
+            nodes = [
+                {"node": name, "version": r["version"]}
+                for name, r in sorted(running.items())
+                if r["engine"] == engine
+            ]
+            available = bool(
+                info["latest"]
+                and any(n["version"] and n["version"] != info["latest"]
+                        for n in nodes)
+            )
+            engines[engine] = {**info, "running": nodes,
+                               "update_available": available}
+        return {"engines": engines}
+
+    def updates_status(self):
+        return 200, self._updates_view()
 
     def admin_stats(self):
         """One read for the whole dashboard: users and tree growth,
@@ -1383,6 +1492,9 @@ def make_handler(core, api_tokens):
             if parts == ["admin", "users"]:
                 code, obj = core.list_users()
                 return self._send(code, obj)
+            if parts == ["admin", "updates"]:
+                code, obj = core.updates_status()
+                return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
@@ -1431,6 +1543,9 @@ def make_handler(core, api_tokens):
                 if not isinstance(engine, str):
                     return self._send(400, {"error": "engine required"})
                 code, obj = core.set_node_engine(int(parts[1]), engine)
+                return self._send(code, obj)
+            if path == "/admin/updates/check":
+                code, obj = core.check_updates()
                 return self._send(code, obj)
             if path == "/admin/costs":
                 code, obj = core.add_cost(
@@ -1552,7 +1667,12 @@ def make_handler(core, api_tokens):
                     return self._send(
                         400, {"error": "engine must be a string"}
                     )
-                code, obj = core.node_heartbeat(name, engine)
+                version = body.get("engine_version")
+                if version is not None and not isinstance(version, str):
+                    return self._send(
+                        400, {"error": "engine_version must be a string"}
+                    )
+                code, obj = core.node_heartbeat(name, engine, version)
                 return self._send(code, obj)
             if path in ("/subscriptions/reset", "/invites/reset"):
                 user_id = body.get("user_id")
@@ -1588,6 +1708,23 @@ def main():
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))
     core = Core(db_path)
+    # The update watchman's automatic pass (stage 7). Off unless the
+    # deployment asks for it: J4M_UPDATE_WATCH_HOURS=6 checks GitHub
+    # every six hours, the first one a minute after boot. The manual
+    # check through the panel works either way. Judgement about an
+    # update — switch, wait, ignore — stays with a human; this only
+    # watches.
+    watch_hours = float(os.environ.get("J4M_UPDATE_WATCH_HOURS", "0"))
+    if watch_hours > 0:
+        def _watch():
+            time.sleep(60)
+            while True:
+                try:
+                    core.check_updates()
+                except Exception:
+                    pass  # a failed pass is recorded by the checker
+                time.sleep(watch_hours * 3600)
+        threading.Thread(target=_watch, daemon=True).start()
     server = ThreadingHTTPServer((host, port), make_handler(core, api_tokens))
     print(f"J4M core listening on {host}:{port} (db: {db_path})")
     server.serve_forever()

@@ -105,6 +105,12 @@ class CoreClient:
     def add_cost(self, body):
         return self.call("POST", "/admin/costs", body)
 
+    def updates(self):
+        return self.call("GET", "/admin/updates")
+
+    def check_updates(self):
+        return self.call("POST", "/admin/updates/check")
+
     def revoke_user(self, user_id):
         return self.call("POST", f"/admin/users/{user_id}/revoke")
 
@@ -141,7 +147,7 @@ input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
 def page(title, body, nav=True):
     nav_html = (
         '<nav><a href="/">Dashboard</a><a href="/users">Users</a>'
-        '<a href="/costs">Costs</a>'
+        '<a href="/costs">Costs</a><a href="/updates">Updates</a>'
         '<form method="post" action="/logout" style="display:inline">'
         '<button type="submit">Log out</button></form></nav>'
         if nav else ""
@@ -325,6 +331,46 @@ def costs_page(costs, summary, error=None):
     return page("Costs", body)
 
 
+def updates_page(updates):
+    rows = ""
+    for engine, info in sorted(updates["engines"].items()):
+        running = ", ".join(
+            f'{esc(n["node"])}: {esc(n["version"] or "unknown")}'
+            for n in info["running"]
+        ) or "no node is running it"
+        if info["error"]:
+            status = ('<span class="revoked">check failed: '
+                      f'{esc(info["error"])}</span>')
+        elif info["latest"] is None:
+            status = "not checked yet"
+        elif info["update_available"]:
+            status = ('<span class="revoked">update available</span>')
+        else:
+            status = "up to date"
+        latest = (
+            f'<a href="{esc(info["url"])}">{esc(info["latest"])}</a>'
+            if info["latest"] else "—"
+        )
+        checked = fmt_age(info["checked_at"], time.time()) \
+            if info["checked_at"] else "never"
+        rows += (
+            f"<tr><td>{esc(engine)}</td><td>{running}</td>"
+            f"<td>{latest}</td><td>{status}</td><td>{checked}</td>"
+            "</tr>"
+        )
+    body = (
+        "<table><tr><th>Engine</th><th>Running</th><th>Latest</th>"
+        "<th>Status</th><th>Checked</th></tr>"
+        + rows + "</table>"
+        + '<form method="post" action="/updates/check">'
+          '<button type="submit">Check now</button></form>'
+          "<p>The watchman only watches. Whether an update is worth "
+          "switching for is a human decision; nothing here upgrades "
+          "anything by itself.</p>"
+    )
+    return page("Engine updates", body)
+
+
 def make_handler(core, password):
     expected_cookie = hmac.new(
         SESSION_SECRET.encode(), b"operator", hashlib.sha256
@@ -403,6 +449,16 @@ def make_handler(core, password):
                         502, page("Error", '<p class="err">The core '
                                   "refused the user list.</p>"))
                 return self._send_html(200, users_page(obj["users"]))
+            if path == "/updates":
+                result = self._core_or_down(core.updates)
+                if result is None:
+                    return
+                code, obj = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the updates read.</p>"))
+                return self._send_html(200, updates_page(obj))
             if path == "/costs":
                 result = self._core_or_down(core.costs)
                 if result is None:
@@ -436,6 +492,11 @@ def make_handler(core, password):
                     "Set-Cookie":
                         f"{SESSION_COOKIE}=; HttpOnly; Path=/; "
                         "Max-Age=0"})
+            if path == "/updates/check":
+                result = self._core_or_down(core.check_updates)
+                if result is None:
+                    return
+                return self._redirect("/updates")
             if path == "/costs":
                 form = self._form()
                 body = {"label": form.get("label", ""),

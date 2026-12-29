@@ -1462,6 +1462,14 @@ class Stage7AdminTest(unittest.TestCase):
         self.assertNotIn("subscription", mine[0])
         self.assertNotIn("vless_uuid", mine[0])
 
+    def test_updates_endpoint_shape_before_any_check(self):
+        code, obj = self.panel("GET", "/admin/updates")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(set(obj["engines"]), {"singbox", "xray"})
+        for info in obj["engines"].values():
+            self.assertIsNone(info["latest"])
+            self.assertFalse(info["update_available"])
+
     def test_revoke_edge(self):
         code, node = self.panel("POST", "/admin/nodes",
                                 {"name": "node-x"})
@@ -1476,6 +1484,61 @@ class Stage7AdminTest(unittest.TestCase):
         self.assertEqual(obj["edge"]["status"], "revoked")
         code, _ = self.panel("POST", "/admin/edges/9999/revoke")
         self.assertEqual(code, 404)
+
+
+class Stage7WatchmanTest(unittest.TestCase):
+    """The update watchman, unit-level: the Core gets a fake release
+    fetcher, so no test ever touches the real GitHub. A node that
+    heartbeats an old engine version must light up as
+    update-available; a failed fetch must read as a failed check,
+    not as 'no update'."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, REPO_ROOT)
+        sys.path.insert(0, os.path.join(REPO_ROOT, "core"))
+        import j4m_core
+        cls.j4m_core = j4m_core
+
+    def make_core(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        def fake_fetcher(repo):
+            if "sing-box" in repo:
+                return {"tag": "9.9.9",
+                        "url": "https://example.invalid/rel"}
+            raise OSError("network is down (fake)")
+
+        return self.j4m_core.Core(
+            os.path.join(tmp.name, "watchman.db"),
+            release_fetcher=fake_fetcher)
+
+    def test_check_records_latest_and_failure(self):
+        core = self.make_core()
+        code, view = core.check_updates()
+        self.assertEqual(code, 200)
+        self.assertEqual(view["engines"]["singbox"]["latest"], "9.9.9")
+        self.assertIsNone(view["engines"]["xray"]["latest"])
+        self.assertIn("network is down",
+                      view["engines"]["xray"]["error"])
+
+    def test_old_running_version_flags_update(self):
+        core = self.make_core()
+        core.node_heartbeat("node-1", "singbox", "1.0.0")
+        core.check_updates()
+        code, view = core.updates_status()
+        self.assertEqual(code, 200)
+        singbox = view["engines"]["singbox"]
+        self.assertTrue(singbox["update_available"])
+        self.assertEqual(singbox["running"],
+                         [{"node": "node-1", "version": "1.0.0"}])
+        # Same version as the latest release: no flag.
+        core.node_heartbeat("node-2", "singbox", "9.9.9")
+        code, view = core.updates_status()
+        versions = {n["node"]: n["version"]
+                    for n in view["engines"]["singbox"]["running"]}
+        self.assertEqual(versions["node-2"], "9.9.9")
 
 
 if __name__ == "__main__":

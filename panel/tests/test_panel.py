@@ -188,6 +188,16 @@ class PanelTest(unittest.TestCase):
         code, body = self.get(opener, "/costs")
         self.assertIn("big box", body)
 
+    def test_updates_page(self):
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/updates")
+        self.assertEqual(code, 200)
+        self.assertIn("singbox", body)
+        self.assertIn("xray", body)
+        self.assertIn("not checked yet", body)
+        self.assertIn("Check now", body)
+
     def test_revoke_user_through_panel(self):
         code, root = self.core_call(
             "POST", "/admin/roots", {"display_name": "Panel Victim"})
