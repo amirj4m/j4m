@@ -159,6 +159,8 @@ th, td { border: 1px solid #ccc; padding: .35rem .6rem;
 button { cursor: pointer; }
 .revoked { color: #b00020; font-weight: 600; }
 .flagged { color: #b26a00; font-weight: 600; }
+.idle { color: #555; background: #e8e8e8; border-radius: .3rem;
+        padding: 0 .4rem; font-weight: 600; }
 input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
 """
 
@@ -433,6 +435,9 @@ def _unflag_form(user_id, next_path):
 
 
 def users_page(users, error=None):
+    idle_count = sum(
+        1 for u in users if (u.get("usage") or {}).get("idle")
+    )
     rows = ""
     for u in users:
         actions = []
@@ -456,6 +461,12 @@ def users_page(users, error=None):
                 ' <span class="flagged">⚑ FLAGGED</span>'
                 f'<br>{esc(u.get("flag_reason") or "")}'
             )
+        if (u.get("usage") or {}).get("idle"):
+            # The no-usage badge: a grey housekeeping marker for
+            # accounts that registered and never connected. It is
+            # deliberately NOT the suspicion flag — idle users do
+            # not belong on the flagged page.
+            status += ' <span class="idle">بدون مصرف</span>'
         rows += (
             f'<tr><td>{u["id"]}</td><td>{esc(u["display_name"])}</td>'
             f'<td>{esc(u["user_code"] or "")}</td>'
@@ -467,8 +478,13 @@ def users_page(users, error=None):
     if not rows:
         rows = '<tr><td colspan="8">no users yet</td></tr>'
     err = f'<p class="err">{esc(error)}</p>' if error else ""
+    idle_line = (
+        f"<p>{idle_count} idle (بدون مصرف) — registered over a day "
+        "ago and never used.</p>"
+    )
     body = (
         err
+        + idle_line
         + "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
         "<th>Parent</th><th>Status</th><th>Created</th><th></th></tr>"
         + rows + "</table>"

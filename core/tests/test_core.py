@@ -2583,5 +2583,153 @@ class SuspicionFlagTest(unittest.TestCase):
         self.assertEqual(mine[0]["signals"]["children"], 1)
 
 
+class NoUsageBadgeTest(unittest.TestCase):
+    """The no-usage badge: an account older than a day that has
+    never had a connection on its doors reads idle in the panel's
+    user list. It is a computed housekeeping marker — no new
+    tracking, no flag fields touched. Boots its own core with a
+    panel token, like SuspicionFlagTest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
+            J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call_as(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def panel(self, method, path, body=None):
+        return self.call_as(PANEL_TOKEN, method, path, body)
+
+    def make_root(self, name):
+        code, obj = self.panel("POST", "/admin/roots",
+                               {"display_name": name})
+        self.assertEqual(code, 201, obj)
+        return obj["user"]
+
+    def listed(self, user_id):
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"] if u["id"] == user_id]
+        self.assertEqual(len(mine), 1)
+        return mine[0]
+
+    def backdate(self, user_id, seconds_ago):
+        """Move a user's created_at into the past, straight in the
+        test DB — the core reads the table fresh on every list, so
+        the next GET /admin/users sees the aged account."""
+        db = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            db.execute(
+                "UPDATE users SET created_at = ? WHERE id = ?",
+                (time.time() - seconds_ago, user_id),
+            )
+            db.commit()
+        finally:
+            db.close()
+
+    def test_fresh_user_is_not_idle(self):
+        user = self.make_root("Fresh Root")
+        row = self.listed(user["id"])
+        self.assertIn("usage", row)
+        self.assertIsNone(row["usage"]["last_activity"])
+        self.assertFalse(row["usage"]["idle"])
+
+    def test_old_silent_user_is_idle(self):
+        user = self.make_root("Never Used")
+        self.backdate(user["id"], 25 * 3600)
+        row = self.listed(user["id"])
+        self.assertTrue(row["usage"]["idle"])
+        self.assertIsNone(row["usage"]["last_activity"])
+        # The badge is not the flag: the flag fields stay untouched.
+        self.assertEqual(row["flagged"], 0)
+        self.assertIsNone(row["flag_reason"])
+        self.assertIsNone(row["flagged_at"])
+
+    def test_user_with_door_activity_is_never_idle(self):
+        user = self.make_root("Quiet But Used")
+        self.backdate(user["id"], 25 * 3600)
+        t = time.time()
+        code, obj = self.call_as(TEST_TOKEN, "POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": user["door_tcp"], "ip": "127.0.0.1",
+                 "ts": t},
+            ],
+        })
+        self.assertEqual(code, 200, obj)
+        row = self.listed(user["id"])
+        self.assertIsNotNone(row["usage"]["last_activity"])
+        self.assertFalse(row["usage"]["idle"])
+
+    def test_public_root_is_never_idle(self):
+        code, obj = self.panel("POST", "/admin/public-root",
+                               {"display_name": "عمومی"})
+        self.assertIn(code, (200, 201), obj)
+        pub = obj["user"]
+        self.assertEqual(pub["is_public_root"], 1)
+        self.backdate(pub["id"], 72 * 3600)
+        row = self.listed(pub["id"])
+        self.assertFalse(row["usage"]["idle"])
+
+
 if __name__ == "__main__":
     unittest.main()
