@@ -1600,9 +1600,11 @@ class ConcurrentCountingTest(unittest.TestCase):
                                {"display_name": "Doored"})
         self.assertEqual(code, 201, root)
         user = root["user"]
-        # A block of three consecutive doors, allocated in order.
-        self.assertEqual(user["door_hy2"], user["door_tcp"] + 1)
-        self.assertEqual(user["door_tuic"], user["door_tcp"] + 2)
+        # One door in each band: the bands sit DOOR_BLOCKS (300 by
+        # default) apart, and a user's index is the same in all
+        # three.
+        self.assertEqual(user["door_hy2"] - user["door_tcp"], 300)
+        self.assertEqual(user["door_tuic"] - user["door_tcp"], 600)
         code, bundle64 = self.fetch_sub(root["links"]["subscription"])
         self.assertEqual(code, 200)
         import base64

@@ -217,11 +217,12 @@ SEGMENTS = (SEGMENT_GREEN, SEGMENT_YELLOW)
 RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
 
 # Concurrency counting (the distinct-IP ceiling, see the counting
-# section of the Core class). Doors: each user's edge ports are a
-# block of three (VLESS tcp, Hysteria2 udp, TUIC udp) starting at
-# DOOR_BASE_PORT; the edge forwards its whole door range to the
-# node, so a user minted by the bot works the moment they exist —
-# no per-user edge change is ever needed.
+# section of the Core class). Doors: each user gets one port in
+# each of three bands — VLESS tcp, Hysteria2 udp, TUIC udp — laid
+# out from DOOR_BASE_PORT in bands of DOOR_BLOCKS, so the edge can
+# forward each band as one clean range to its node's port. A user
+# minted by the bot works the moment they exist: no per-user edge
+# change is ever needed.
 DOOR_BASE_PORT = int(os.environ.get("J4M_DOOR_BASE_PORT", "20000"))
 DOOR_BLOCKS = int(os.environ.get("J4M_DOOR_BLOCKS", "300"))
 #: Sliding window the distinct-IP count looks at.
@@ -641,19 +642,24 @@ class Core:
         return self._user_dict(user_id), links
 
     def _alloc_doors(self):
-        """The next free door block, or None when the configured
-        range is full. Monotonic: MAX over every user ever minted,
-        revoked included — a door is never reused, so a dead user's
-        door can never wake up wearing a new user's name. Caller
-        holds the lock (or is inside init's migration)."""
+        """The next free door index, as (tcp, hy2, tuic) ports in
+        the three bands, or None when the bands are full. Monotonic:
+        MAX over every user ever minted, revoked included — a door
+        is never reused, so a dead user's door can never wake up
+        wearing a new user's name. Caller holds the lock (or is
+        inside init's migration)."""
         row = self.db.execute(
             "SELECT MAX(door_tcp) AS m FROM users"
             " WHERE door_tcp IS NOT NULL"
         ).fetchone()
-        nxt = DOOR_BASE_PORT if row["m"] is None else row["m"] + 3
-        if nxt + 2 >= DOOR_BASE_PORT + DOOR_BLOCKS * 3:
+        k = 0 if row["m"] is None else row["m"] - DOOR_BASE_PORT + 1
+        if k >= DOOR_BLOCKS:
             return None
-        return (nxt, nxt + 1, nxt + 2)
+        return (
+            DOOR_BASE_PORT + k,
+            DOOR_BASE_PORT + DOOR_BLOCKS + k,
+            DOOR_BASE_PORT + 2 * DOOR_BLOCKS + k,
+        )
 
     def _mint_credentials(self, user_id):
         """Per-protocol credentials, generated once at user creation and
