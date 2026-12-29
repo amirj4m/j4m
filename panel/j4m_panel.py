@@ -120,6 +120,9 @@ class CoreClient:
     def revoke_edge(self, edge_id):
         return self.call("POST", f"/admin/edges/{edge_id}/revoke")
 
+    def edges(self):
+        return self.call("GET", "/admin/edges")
+
 
 class CoreDown(Exception):
     pass
@@ -150,6 +153,7 @@ input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
 def page(title, body, nav=True):
     nav_html = (
         '<nav><a href="/">Dashboard</a><a href="/users">Users</a>'
+        '<a href="/edges">Edges</a>'
         '<a href="/costs">Costs</a><a href="/updates">Updates</a>'
         '<form method="post" action="/logout" style="display:inline">'
         '<button type="submit">Log out</button></form></nav>'
@@ -201,7 +205,124 @@ def live_section(live):
     )
 
 
-def dashboard_page(stats, live=None):
+def verdict_html(verdict):
+    """A verdict as the operator should feel it: ok is calm,
+    suspect is a raised eyebrow, blocked and down are red."""
+    cls = {"ok": "ok", "suspect": "alarm", "blocked": "err",
+           "down": "err"}.get(verdict, "")
+    return f'<span class="{cls}">{esc(verdict or "unknown")}</span>'
+
+
+def fleet_section(fleet):
+    """The stage-8 fleet strip for the dashboard: one line per
+    edge with its verdict, then the recent detection/rotation
+    events — the things the operator must see without clicking."""
+    now_ts = time.time()
+    rows = ""
+    for e in fleet["edges"]:
+        role = e.get("role") or "—"
+        seg = e.get("segment") or "—"
+        rows += (
+            f'<tr><td>{esc(e.get("name") or e.get("address") or "")}'
+            f'</td><td>{esc(e.get("host") or "")}</td>'
+            f'<td>{esc(seg)}</td><td>{esc(role)}</td>'
+            f'<td>{fmt_age(e.get("last_heartbeat"), now_ts)}</td>'
+            f'<td>{verdict_html(e.get("verdict"))}</td></tr>'
+        )
+    if not rows:
+        rows = '<tr><td colspan="6">no edges known yet</td></tr>'
+    events = ""
+    for ev in fleet.get("events", []):
+        payload = ev.get("payload", {})
+        who = payload.get("edge") or payload.get("from_edge") or ""
+        extra = ""
+        if ev["kind"] == "edge_rotated":
+            extra = f' → {esc(payload.get("to_edge") or "")}'
+        elif ev["kind"] == "edge_verdict":
+            extra = (f' {esc(payload.get("from") or "")} → '
+                     f'{esc(payload.get("to") or "")}')
+        events += (
+            f'<tr><td>{fmt_date(ev["ts"])}</td>'
+            f'<td>{esc(ev["kind"])}</td>'
+            f'<td>{esc(who)}{extra}</td></tr>'
+        )
+    if not events:
+        events = ('<tr><td colspan="3">no detection or rotation '
+                  "events yet</td></tr>")
+    return (
+        "<h2>Edge fleet</h2><table><tr><th>Edge</th><th>Host</th>"
+        "<th>Segment</th><th>Role</th><th>Last heartbeat</th>"
+        "<th>Verdict</th></tr>" + rows + "</table>"
+        "<h2>Detection &amp; rotation events</h2><table>"
+        "<tr><th>When</th><th>Event</th><th>Detail</th></tr>"
+        + events + "</table>"
+    )
+
+
+def edges_page(fleet, nodes):
+    """The fleet page (stage 8): per edge — identity, assignment,
+    pulse, the eye's witness, verdict; then the nodes with their
+    draining flags. Everything the rotation machinery believes,
+    on one screen."""
+    now_ts = time.time()
+    rows = ""
+    for e in fleet["edges"]:
+        if e.get("eye_ts") is None:
+            eye = "no reports"
+        elif e.get("eye_silent"):
+            eye = "SILENT — no report for " + fmt_age(
+                e.get("eye_ts"), now_ts).replace(" ago", "")
+        elif e.get("eye_reachable"):
+            eye = f'reaches it ({e.get("eye_latency_ms")} ms, ' \
+                  + fmt_age(e.get("eye_ts"), now_ts) + ")"
+        else:
+            eye = "FAILING — streak " \
+                  f'{e.get("eye_fail_streak") or 0}, last ' \
+                  + fmt_age(e.get("eye_ts"), now_ts)
+        target = {1: "ok", 0: "FAILING"}.get(
+            e.get("last_target_ok"), "—")
+        rows += (
+            f'<tr><td>{esc(e.get("name") or "")}</td>'
+            f'<td>{esc(e.get("host") or e.get("address") or "")}</td>'
+            f'<td>{esc(e.get("segment") or "—")}</td>'
+            f'<td>{esc(e.get("role") or "—")}</td>'
+            f'<td>{esc(e.get("status") or "")}</td>'
+            f'<td>{fmt_age(e.get("last_heartbeat"), now_ts)}'
+            f' (target {target})</td>'
+            f'<td>{esc(eye)}</td>'
+            f'<td>{verdict_html(e.get("verdict"))}</td></tr>'
+        )
+    if not rows:
+        rows = '<tr><td colspan="8">no edges known yet</td></tr>'
+    assignments = fleet.get("assignments", {})
+    assign_line = ", ".join(
+        f'{esc(seg)} → {esc(name or "env fallback")}'
+        for seg, name in sorted(assignments.items()))
+    node_rows = ""
+    for n in nodes:
+        node_rows += (
+            f'<tr><td>{esc(n["name"])}</td>'
+            f'<td>{esc(n["engine"])}</td>'
+            f'<td>{esc(n["status"])}</td>'
+            f'<td>{"yes" if n.get("draining") else "no"}</td>'
+            f'<td>{fmt_age(n["last_heartbeat"], now_ts)}</td></tr>'
+        )
+    if not node_rows:
+        node_rows = '<tr><td colspan="5">no nodes registered</td></tr>'
+    body = (
+        f"<p>Segment assignments: {assign_line}</p>"
+        "<table><tr><th>Edge</th><th>Host</th><th>Segment</th>"
+        "<th>Role</th><th>Status</th><th>Heartbeat</th>"
+        "<th>Eye (Iran)</th><th>Verdict</th></tr>"
+        + rows + "</table>"
+        "<h2>Nodes</h2><table><tr><th>Name</th><th>Engine</th>"
+        "<th>Status</th><th>Draining</th><th>Last heartbeat</th>"
+        "</tr>" + node_rows + "</table>"
+    )
+    return page("Edges", body)
+
+
+def dashboard_page(stats, live=None, fleet=None):
     now_ts = time.time()
     users = stats["users"]
     costs = stats["costs"]
@@ -265,6 +386,7 @@ def dashboard_page(stats, live=None):
     body = (
         banner
         + (live_section(live) if live else "")
+        + (fleet_section(fleet) if fleet else "")
         + f'<div class="cards">{cards}</div>'
         + "<h2>Tree growth (14 days)</h2><table>"
           "<tr><th>Date</th><th>Signups</th></tr>"
@@ -472,8 +594,29 @@ def make_handler(core, password):
                 live_result = self._core_or_down(core.live)
                 if live_result is not None and live_result[0] == 200:
                     live = live_result[1]
+                fleet = None
+                fleet_result = self._core_or_down(core.edges)
+                if fleet_result is not None \
+                        and fleet_result[0] == 200:
+                    fleet = fleet_result[1]
                 return self._send_html(
-                    200, dashboard_page(stats, live))
+                    200, dashboard_page(stats, live, fleet))
+            if path == "/edges":
+                result = self._core_or_down(core.edges)
+                if result is None:
+                    return
+                code, fleet = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the edges read.</p>"))
+                nodes = []
+                stats_result = self._core_or_down(core.stats)
+                if stats_result is not None \
+                        and stats_result[0] == 200:
+                    nodes = stats_result[1].get("nodes", [])
+                return self._send_html(
+                    200, edges_page(fleet, nodes))
             if path == "/users":
                 result = self._core_or_down(core.users)
                 if result is None:
