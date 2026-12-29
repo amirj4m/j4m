@@ -2731,5 +2731,193 @@ class NoUsageBadgeTest(unittest.TestCase):
         self.assertFalse(row["usage"]["idle"])
 
 
+class UsageAccountingTest(unittest.TestCase):
+    """Usage accounting: the edge's per-door byte deltas land in
+    the core's usage ledger under the Athens day of the report, and
+    the panel's reads carry per-user today/total bytes plus the
+    fleet's day. A user's word is not evidence; these numbers are
+    the beta's measuring stick. Boots its own core like
+    NoUsageBadgeTest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
+            J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call_as(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def panel(self, method, path, body=None):
+        return self.call_as(PANEL_TOKEN, method, path, body)
+
+    def make_root(self, name):
+        code, obj = self.panel("POST", "/admin/roots",
+                               {"display_name": name})
+        self.assertEqual(code, 201, obj)
+        return obj["user"]
+
+    def listed(self, user_id):
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"] if u["id"] == user_id]
+        self.assertEqual(len(mine), 1)
+        return mine[0]
+
+    def report_usage(self, rows, connections=None):
+        code, obj = self.call_as(TEST_TOKEN, "POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": connections or [],
+            "usage": rows,
+        })
+        self.assertEqual(code, 200, obj)
+
+    def test_deltas_from_two_reports_accumulate(self):
+        user = self.make_root("Heavy Nephew")
+        t = time.time()
+        # Two doors of the same user in one report, then a second
+        # report: every delta lands on the same owner and day.
+        self.report_usage([
+            {"door": user["door_tcp"], "up": 1000, "down": 5000,
+             "ts": t},
+            {"door": user["door_hy2"], "up": 2000, "down": 6000,
+             "ts": t},
+        ])
+        self.report_usage([
+            {"door": user["door_tcp"], "up": 500, "down": 1500,
+             "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"], {
+            "today_up": 3500, "today_down": 12500,
+            "total_up": 3500, "total_down": 12500,
+        })
+
+    def test_other_day_delta_lands_in_its_own_row(self):
+        import datetime
+        from zoneinfo import ZoneInfo
+        user = self.make_root("Weekend Visitor")
+        old_ts = time.time() - 3 * 86400
+        self.report_usage([
+            {"door": user["door_tuic"], "up": 777, "down": 888,
+             "ts": old_ts},
+        ])
+        row = self.listed(user["id"])
+        # Not today's bytes — but fully inside the totals.
+        self.assertEqual(row["usage_bytes"]["today_up"], 0)
+        self.assertEqual(row["usage_bytes"]["today_down"], 0)
+        self.assertEqual(row["usage_bytes"]["total_up"], 777)
+        self.assertEqual(row["usage_bytes"]["total_down"], 888)
+        # And the ledger row carries that day's Athens date.
+        expected_day = datetime.datetime.fromtimestamp(
+            old_ts, ZoneInfo("Europe/Athens")).date().isoformat()
+        db = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            days = [r[0] for r in db.execute(
+                "SELECT day FROM usage_daily WHERE user_id = ?",
+                (user["id"],))]
+        finally:
+            db.close()
+        self.assertEqual(days, [expected_day])
+
+    def test_report_without_usage_changes_nothing(self):
+        user = self.make_root("Quiet Cousin")
+        t = time.time()
+        # The pre-accounting report shape: connections only.
+        code, obj = self.call_as(TEST_TOKEN, "POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": user["door_tcp"], "ip": "127.0.0.1",
+                 "ts": t},
+            ],
+        })
+        self.assertEqual(code, 200, obj)
+        # A usage row for a door nobody owns attributes to nobody.
+        self.report_usage([
+            {"door": 29999, "up": 10 ** 9, "down": 10 ** 9, "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"], {
+            "today_up": 0, "today_down": 0,
+            "total_up": 0, "total_down": 0,
+        })
+
+    def test_fleet_totals_in_admin_stats(self):
+        code, before = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, before)
+        user = self.make_root("Fleet Contributor")
+        t = time.time()
+        self.report_usage([
+            {"door": user["door_tcp"], "up": 4000, "down": 9000,
+             "ts": t},
+        ])
+        code, after = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, after)
+        self.assertEqual(
+            after["usage"]["today_up"] - before["usage"]["today_up"],
+            4000)
+        self.assertEqual(
+            after["usage"]["today_down"]
+            - before["usage"]["today_down"],
+            9000)
+
+
 if __name__ == "__main__":
     unittest.main()

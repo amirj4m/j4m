@@ -177,6 +177,30 @@ reads. Revocation stays the only kill switch.
                             housekeeping badge, separate from the
                             suspicion flag on purpose).
 
+Usage accounting (stage 9, pulled forward at the owner's order of
+29 Dec 2026): a user's word is not evidence — the panel shows how
+many bytes each account actually consumed. The edge counts every
+byte it relays per door and per direction and adds the deltas to
+its stats reports; the core attributes door -> user exactly like
+the connection reports and accumulates the deltas into
+usage_daily under the Europe/Athens day of the report. This is
+measurement only: no quota, no throttle, no cutoff reads this
+table in v1.
+
+    POST /edges/stats       {"edge": ..., "connections": [...],
+                            "usage": [{"door": ..., "up": ...,
+                            "down": ..., "ts": ...}]} — the "usage"
+                            half is optional; reports without it
+                            (an older edge) are accepted and change
+                            no usage.
+    GET  /admin/users       every user dict now also carries
+                            "usage_bytes": {today_up, today_down,
+                            total_up, total_down} — today is the
+                            Athens day; totals span all days.
+    GET  /admin/stats       now also carries "usage": {today_up,
+                            today_down} — the fleet's served bytes
+                            for the Athens day, for the dashboard.
+
 Engine toggle (stage 6):
 
     POST /nodes/{id}/engine  {"engine": "singbox"|"xray"} — set the
@@ -218,6 +242,7 @@ Display names (stage 6.6; the owner's decision of 28 Dec 2026):
 """
 
 import base64
+import datetime
 import json
 import os
 import secrets
@@ -229,6 +254,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -403,11 +429,36 @@ CREATE TABLE IF NOT EXISTS credentials (
     tuic_password TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usage_daily (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    day TEXT NOT NULL,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+);
 """
 
 
 def now():
     return time.time()
+
+
+# Usage days are the operator's days (usage accounting, stage 9
+# pulled forward): a byte relayed at 01:00 Athens belongs to the
+# Athens date the operator will read in the panel, not to the UTC
+# date. A box without tzdata falls back to UTC rather than refusing
+# to start — the ledger's days shift, its bytes do not.
+try:
+    ATHENS_TZ = ZoneInfo("Europe/Athens")
+except Exception:  # no tzdata available
+    ATHENS_TZ = datetime.timezone.utc
+
+
+def athens_day(ts):
+    """The Europe/Athens calendar date (YYYY-MM-DD) of a Unix
+    timestamp."""
+    return datetime.datetime.fromtimestamp(
+        ts, ATHENS_TZ).date().isoformat()
 
 
 #: The engine update watchman (stage 7; the owner's decision of
@@ -2208,12 +2259,39 @@ class Core:
         )
         return {"last_activity": last, "idle": idle}
 
+    def _usage_bytes(self, t):
+        """Per-user byte totals from the usage ledger: today's
+        (Athens day) up/down and the all-days totals, keyed by user
+        id. Users with no ledger rows are absent; the caller reads
+        them as zero. Caller holds the lock."""
+        today = athens_day(t)
+        out = {}
+        for r in self.db.execute(
+            "SELECT user_id,"
+            " SUM(CASE WHEN day = ? THEN up_bytes ELSE 0 END)"
+            "   AS today_up,"
+            " SUM(CASE WHEN day = ? THEN down_bytes ELSE 0 END)"
+            "   AS today_down,"
+            " SUM(up_bytes) AS total_up,"
+            " SUM(down_bytes) AS total_down"
+            " FROM usage_daily GROUP BY user_id",
+            (today, today),
+        ).fetchall():
+            out[r["user_id"]] = {
+                "today_up": r["today_up"] or 0,
+                "today_down": r["today_down"] or 0,
+                "total_up": r["total_up"] or 0,
+                "total_down": r["total_down"] or 0,
+            }
+        return out
+
     def list_users(self):
         """The panel's user table: every account with its place in
-        the tree, its suspicion flag, its signal summary and its
-        usage marker. No link tokens and no credentials — the panel
-        revokes and resets through the dedicated endpoints; it
-        never needs to see a live link."""
+        the tree, its suspicion flag, its signal summary, its
+        no-usage marker and its byte totals from the usage ledger.
+        No link tokens and no credentials — the panel revokes and
+        resets through the dedicated endpoints; it never needs to
+        see a live link."""
         with self.lock:
             rows = self.db.execute(
                 "SELECT id, parent_id, display_name, telegram_id,"
@@ -2224,6 +2302,9 @@ class Core:
             ).fetchall()
             signals = self._user_signals(rows)
             t = now()
+            byte_totals = self._usage_bytes(t)
+            zero = {"today_up": 0, "today_down": 0,
+                    "total_up": 0, "total_down": 0}
             users = []
             for r in rows:
                 u = dict(r)
@@ -2231,6 +2312,7 @@ class Core:
                     u.pop(door_col, None)
                 u["signals"] = signals[r["id"]]
                 u["usage"] = self._user_usage(r, signals[r["id"]], t)
+                u["usage_bytes"] = byte_totals.get(r["id"], zero)
                 users.append(u)
             return 200, {"users": users}
 
@@ -2329,10 +2411,16 @@ class Core:
     # (door, source IP, time) — it holds no user data and learns
     # nothing; the core alone knows which user a door belongs to.
 
-    def ingest_edge_stats(self, edge_name, connections):
-        """One edge report: [{door, ip, ts}]. Stored in memory only —
-        a core restart forgets the window and the next reports (a
-        minute apart) rebuild it; nothing here is history."""
+    def ingest_edge_stats(self, edge_name, connections, usage=None):
+        """One edge report: connections [{door, ip, ts}] and,
+        optionally, byte deltas [{door, up, down, ts}]. The
+        connections are stored in memory only — a core restart
+        forgets the window and the next reports (a minute apart)
+        rebuild it; nothing there is history. The byte deltas are
+        the opposite: they land in the durable usage ledger
+        (usage_daily) in this same commit. A report without the
+        usage half (an older edge) is accepted and changes no
+        usage."""
         with self.lock:
             t = now()
             for c in connections or []:
@@ -2343,10 +2431,50 @@ class Core:
                 except (KeyError, TypeError, ValueError):
                     continue
                 self._door_conns.setdefault(door, []).append((ip, ts))
+            self._ingest_usage(usage, t)
             self._prune_stats(t)
             self._evaluate_ceiling(t)
             self.db.commit()
             return 200, {"ok": True, "doors": len(self._door_conns)}
+
+    def _ingest_usage(self, usage, t):
+        """Per-door byte deltas from one edge report, attributed
+        to the door's owner and accumulated into usage_daily under
+        the Athens day of each delta's own timestamp. Caller holds
+        the lock and commits. Unknown doors belong to nobody and
+        are dropped, exactly like unknown-door connections; a
+        malformed row is skipped, never fatal — the edge's report
+        must not be able to take the ledger down with it."""
+        if not usage:
+            return
+        owners = {}
+        for r in self.db.execute(
+            "SELECT id, door_tcp, door_hy2, door_tuic FROM users"
+            " WHERE door_tcp IS NOT NULL"
+        ).fetchall():
+            for col in ("door_tcp", "door_hy2", "door_tuic"):
+                if r[col] is not None:
+                    owners[r[col]] = r["id"]
+        for entry in usage:
+            try:
+                door = int(entry["door"])
+                up = max(0, int(entry.get("up") or 0))
+                down = max(0, int(entry.get("down") or 0))
+                ts = float(entry.get("ts") or t)
+            except (KeyError, TypeError, ValueError):
+                continue
+            user_id = owners.get(door)
+            if user_id is None or (up == 0 and down == 0):
+                continue
+            self.db.execute(
+                "INSERT INTO usage_daily"
+                " (user_id, day, up_bytes, down_bytes)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(user_id, day) DO UPDATE SET"
+                " up_bytes = up_bytes + excluded.up_bytes,"
+                " down_bytes = down_bytes + excluded.down_bytes",
+                (user_id, athens_day(ts), up, down),
+            )
 
     def _prune_stats(self, t):
         cutoff = t - STATS_WINDOW_SECONDS
@@ -2457,7 +2585,8 @@ class Core:
     def admin_stats(self):
         """One read for the whole dashboard: users and tree growth,
         nodes with their last heartbeat, edges, the last day's event
-        volume and error count, and the cost summary. Error events
+        volume and error count, the fleet's bytes served today from
+        the usage ledger, and the cost summary. Error events
         are kinds whose name carries 'error' or 'fail' — the core
         logs few today, and the definition is deliberately simple so
         the number can never quietly flatter us."""
@@ -2517,12 +2646,22 @@ class Core:
                 " AND (kind LIKE '%error%' OR kind LIKE '%fail%')",
                 (t - day,),
             ).fetchone()["c"]
+            fleet_today = self.db.execute(
+                "SELECT COALESCE(SUM(up_bytes), 0) AS up,"
+                " COALESCE(SUM(down_bytes), 0) AS down"
+                " FROM usage_daily WHERE day = ?",
+                (athens_day(t),),
+            ).fetchone()
             return 200, {
                 "users": {
                     "total": users_total,
                     "active": users_active,
                     "by_segment": by_segment,
                     "growth_14d": growth,
+                },
+                "usage": {
+                    "today_up": fleet_today["up"],
+                    "today_down": fleet_today["down"],
                 },
                 "nodes": nodes,
                 "edges": [dict(r) for r in edge_rows],
@@ -2904,11 +3043,15 @@ def make_handler(core, api_tokens, eye_token=None):
                 return self._send(code, obj)
             if path == "/edges/stats":
                 edge = body.get("edge")
-                conns = body.get("connections")
-                if not edge or not isinstance(conns, list):
+                conns = body.get("connections", [])
+                usage = body.get("usage")
+                if not edge or not isinstance(conns, list) \
+                        or (usage is not None
+                            and not isinstance(usage, list)):
                     return self._send(
-                        400, {"error": "edge and connections required"})
-                code, obj = core.ingest_edge_stats(edge, conns)
+                        400, {"error": "edge required; connections"
+                                      " and usage must be lists"})
+                code, obj = core.ingest_edge_stats(edge, conns, usage)
                 return self._send(code, obj)
             if path == "/edges/heartbeat":
                 edge = body.get("edge")
