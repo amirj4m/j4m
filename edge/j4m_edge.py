@@ -33,6 +33,12 @@ Environment:
                            kind — a door is just a port number here;
                            without these variables it reports nothing
                            and behaves exactly as before.
+                           The same configuration also switches on
+                           the heartbeat (stage 8): on the same
+                           cadence the edge tells the core "I am
+                           alive, and my forward target is/is not
+                           answering" — the core's half of telling a
+                           blocked edge from a broken one.
     J4M_EDGE_TOKEN         this edge fleet's credential for the core
     J4M_EDGE_NAME          this edge's name in its reports
     J4M_EDGE_REPORT_SECONDS  report cadence (default: 60)
@@ -140,16 +146,19 @@ class ConnectionLog:
 CONNECTION_LOG = ConnectionLog()
 
 
-def _post_stats(core_url, token, edge_name, events):
-    body = json.dumps(
-        {"edge": edge_name, "connections": events}).encode()
+def _post_json(core_url, token, path, payload):
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
-        core_url.rstrip("/") + "/edges/stats", data=body,
-        method="POST")
+        core_url.rstrip("/") + path, data=body, method="POST")
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=10) as resp:
         resp.read()
+
+
+def _post_stats(core_url, token, edge_name, events):
+    _post_json(core_url, token, "/edges/stats",
+               {"edge": edge_name, "connections": events})
 
 
 async def stats_reporter(core_url, token, edge_name, interval):
@@ -168,6 +177,34 @@ async def stats_reporter(core_url, token, edge_name, interval):
             CONNECTION_LOG.put_back(events)
             log(f"stats report failed; keeping {len(events)} "
                 f"events: {e}")
+
+
+# -- heartbeat (stage 8) ---------------------------------------------------
+
+
+def _post_heartbeat(core_url, token, edge_name, target_ok):
+    _post_json(core_url, token, "/edges/heartbeat", {
+        "edge": edge_name, "ts": time.time(), "target_ok": target_ok,
+    })
+
+
+async def heartbeat_reporter(core_url, token, edge_name, interval,
+                             tcp_forwards, udp_forwards):
+    """The edge's pulse, on the same cadence as the stats reports —
+    sent even when there is nothing else to report, because a silent
+    edge is itself a signal (stage 8: the core reads a stale
+    heartbeat as "broken", never as "blocked"). target_ok is the
+    self-check's verdict on the forward targets: alive-but-unusable
+    is a different story from dead, and the edge is the only one who
+    can tell them apart from its side."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            ok = await _target_ok(tcp_forwards, udp_forwards)
+            await asyncio.to_thread(
+                _post_heartbeat, core_url, token, edge_name, ok)
+        except (urllib.error.URLError, OSError) as e:
+            log(f"heartbeat failed: {e}")
 
 
 # -- TCP -----------------------------------------------------------------
@@ -390,6 +427,29 @@ async def check_udp(target_port):
         transport.close()
 
 
+async def _target_ok(tcp_forwards, udp_forwards):
+    """The self-check as one boolean, for the heartbeat: every
+    distinct TCP target accepted a connection, and no UDP target
+    outright refused its probe. Probed once per distinct target —
+    a door range shares one target (see self_check)."""
+    ok = True
+    seen = set()
+    for _listen, target_port in tcp_forwards:
+        if target_port in seen:
+            continue
+        seen.add(target_port)
+        if not (await check_tcp(target_port)).startswith("OK"):
+            ok = False
+    seen = set()
+    for _listen, target_port in udp_forwards:
+        if target_port in seen:
+            continue
+        seen.add(target_port)
+        if (await check_udp(target_port)).startswith("FAIL"):
+            ok = False
+    return ok
+
+
 async def self_check(tcp_forwards, udp_forwards):
     # A door range forwards a hundred doors at one target; probing
     # the same target a hundred times proves nothing extra, so the
@@ -441,12 +501,17 @@ async def run():
     edge_token = os.environ.get("J4M_EDGE_TOKEN", "")
     edge_name = os.environ.get("J4M_EDGE_NAME", "")
     reporter = None
+    heartbeat = None
     if core_url and edge_token and edge_name:
         interval = float(os.environ.get("J4M_EDGE_REPORT_SECONDS", "60"))
         reporter = asyncio.get_running_loop().create_task(
             stats_reporter(core_url, edge_token, edge_name, interval))
+        heartbeat = asyncio.get_running_loop().create_task(
+            heartbeat_reporter(core_url, edge_token, edge_name,
+                               interval, tcp_forwards, udp_forwards))
         log(f"stats reporting on: every {interval:g}s to the core "
             f"as '{edge_name}'")
+        log(f"heartbeat on: every {interval:g}s as '{edge_name}'")
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -456,6 +521,8 @@ async def run():
     log("edge shutting down")
     if reporter is not None:
         reporter.cancel()
+    if heartbeat is not None:
+        heartbeat.cancel()
     for c in closers:
         c.close()
 

@@ -29,6 +29,7 @@ PANEL_PY = os.path.join(REPO_ROOT, "panel", "j4m_panel.py")
 CORE_TOKEN = "throwaway-core-token"
 PANEL_TOKEN = "throwaway-panel-token"
 PANEL_PASSWORD = "throwaway-panel-password"
+EYE_TOKEN = CORE_TOKEN + "-eye"
 EDGE_HOST = "edge1.example.invalid"
 
 
@@ -68,6 +69,7 @@ class PanelTest(unittest.TestCase):
         core_env = dict(
             os.environ,
             J4M_CORE_TOKEN=CORE_TOKEN,
+            J4M_CORE_EYE_TOKEN=EYE_TOKEN,
             J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
             J4M_CORE_DB=os.path.join(cls.tmp.name, "test-core.db"),
             J4M_CORE_PORT=str(cls.core_port),
@@ -110,11 +112,11 @@ class PanelTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     # -- helpers ------------------------------------------------------
-    def core_call(self, method, path, body=None):
+    def core_call(self, method, path, body=None, token=CORE_TOKEN):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.core_base + path, data=data,
                                      method=method)
-        req.add_header("Authorization", f"Bearer {CORE_TOKEN}")
+        req.add_header("Authorization", f"Bearer {token}")
         if data:
             req.add_header("Content-Type", "application/json")
         try:
@@ -222,6 +224,40 @@ class PanelTest(unittest.TestCase):
         self.assertIn("xray", body)
         self.assertIn("not checked yet", body)
         self.assertIn("Check now", body)
+
+    def test_edges_page_and_dashboard_fleet(self):
+        # An edge pulses, registers as green's standby, and the eye
+        # starts failing it: suspect, on both screens.
+        code, _ = self.core_call(
+            "POST", "/edges/heartbeat",
+            {"edge": "panel-edge", "target_ok": True})
+        self.assertEqual(code, 200)
+        code, obj = self.core_call("POST", "/admin/edges", {
+            "name": "panel-edge", "host": "panel.example.invalid",
+            "vless_port": 443, "hysteria2_port": 443,
+            "tuic_port": 8443, "segment": "green", "role": "standby"})
+        self.assertIn(code, (200, 201), obj)
+        code, _ = self.core_call(
+            "POST", "/eye/report",
+            {"edge": "panel-edge", "reachable": False,
+             "latency_ms": None},
+            token=EYE_TOKEN)
+        self.assertEqual(code, 200)
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/edges")
+        self.assertEqual(code, 200)
+        for needle in ("panel-edge", "panel.example.invalid",
+                       "standby", "suspect", "FAILING"):
+            self.assertIn(needle, body)
+        # The dashboard carries the fleet strip and the events.
+        code, body = self.get(opener, "/")
+        self.assertEqual(code, 200)
+        self.assertIn("panel-edge", body)
+        self.assertIn("edge_verdict", body)
+        # The page sits behind the login like every other.
+        code, body = self.get(self.browser(), "/edges")
+        self.assertIn("Log in", body)
 
     def test_revoke_user_through_panel(self):
         code, root = self.core_call(

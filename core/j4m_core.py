@@ -20,6 +20,11 @@ Environment:
     J4M_CORE_EDGE_TOKEN  optional fourth bearer token, issued to the
                      edges for their stats reports (concurrency
                      counting); one fleet credential in v1
+    J4M_CORE_EYE_TOKEN   optional dedicated bearer token for the Iran
+                     eye's reports (stage 8). It authorises exactly
+                     one route, POST /eye/report, and nothing else:
+                     the eye is a phone in someone else's pocket, so
+                     its credential buys the least the system can sell
     J4M_DOOR_BASE_PORT / J4M_DOOR_BLOCKS  the per-user door range on
                      the edge (default: 300 blocks from 20000)
     J4M_MAX_DISTINCT_IPS  the concurrency ceiling: distinct source
@@ -122,6 +127,23 @@ Node-facing routes (used by node_agent, stage 3):
     POST /nodes/heartbeat   {"node": "<name>", "engine": "<engine>"}
                             — recorded as an event; the panel (stage 7)
                             will read liveness from these.
+
+Detection and rotation routes (stage 8):
+
+    POST /edges/heartbeat   {"edge": "<name>", "ts": ..., "target_ok":
+                            bool} — the edge's pulse, on its report
+                            cadence, sent even with no connections to
+                            report. Liveness lands on the edge's row
+                            (keyed by the name it reports under), not
+                            in the event log: a pulse every minute
+                            forever is state, not history.
+    POST /eye/report        {"edge": "<name>", "reachable": bool,
+                            "latency_ms": ..., "ts": ...} — the Iran
+                            eye's reachability verdict on one edge.
+                            Authorised by J4M_CORE_EYE_TOKEN only.
+    GET  /admin/edges       every edge with its liveness, eye state,
+                            verdict and role, the per-segment active
+                            assignment, and node last-heartbeats.
 
 Engine toggle (stage 6):
 
@@ -237,6 +259,36 @@ BREACH_GRACE_SECONDS = float(
     os.environ.get("J4M_BREACH_GRACE_SECONDS", "300"))
 #: Breaches inside a week that escalate rotation into revocation.
 BREACH_STRIKES_TO_REVOKE = 3
+
+# Detection (stage 8): the edge heartbeat cadence the core expects,
+# and how long without one before an edge reads as down — broken or
+# silent, which is a different story from blocked (a blocked edge is
+# alive and saying so; see the verdict section of the Core class).
+EDGE_REPORT_INTERVAL_SECONDS = float(
+    os.environ.get("J4M_EDGE_REPORT_SECONDS", "60"))
+EDGE_STALE_SECONDS = float(
+    os.environ.get(
+        "J4M_EDGE_STALE_SECONDS", str(3 * EDGE_REPORT_INTERVAL_SECONDS)))
+# The Iran eye's half of the verdict: an edge is BLOCKED when the
+# eye has failed to reach it this many times in a row, spread over
+# at least this long — a momentary wobble on one phone's network is
+# not a block, and neither is one bad minute.
+EYE_BLOCK_REPORTS = int(os.environ.get("J4M_EYE_BLOCK_REPORTS", "3"))
+EYE_BLOCK_SPAN_SECONDS = float(
+    os.environ.get("J4M_EYE_BLOCK_SPAN_SECONDS", "180"))
+#: How long without any eye report before the eye's own silence is
+#: raised as an alarm event. Silence never rotates anything by
+#: itself: the eye may be dead precisely because everything is fine
+#: and its battery died — or because Iran went dark, which is a
+#: bigger story than one edge.
+EYE_SILENCE_SECONDS = float(
+    os.environ.get("J4M_EYE_SILENCE_SECONDS", "900"))
+#: Rotation flap damping: at most one automatic rotation per
+#: segment inside this window. A block that flaps must not churn
+#: every user's rendered endpoint back and forth; the second
+#: crossing inside the window is deferred and audited, not acted on.
+ROTATION_COOLDOWN_SECONDS = float(
+    os.environ.get("J4M_ROTATION_COOLDOWN_SECONDS", "3600"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -370,14 +422,10 @@ class Core:
         self._door_conns = {}
         self._over_since = {}
         self._fired_at = {}
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        with self.lock:
-            self.db.executescript(SCHEMA)
-            self._migrate()
-            self.db.commit()
         # Deployment values for rendered configs, from the environment.
         # The defaults are documentation placeholders, never live values.
+        # (Built before the database opens because the stage-8 seed
+        # reads them: the env edge becomes the first assignment.)
         env = os.environ
         self.edge = EdgeEndpoint(
             host=env.get("J4M_EDGE_HOST", "edge1.example.invalid"),
@@ -446,6 +494,13 @@ class Core:
                 env.get("J4M_NODE_TUIC_PORT", str(self.edge.tuic_port))
             ),
         }
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock:
+            self.db.executescript(SCHEMA)
+            self._migrate()
+            self._seed_edge_assignments()
+            self.db.commit()
 
     def _migrate(self):
         """Bring an older database up to the current schema.
@@ -569,6 +624,82 @@ class Core:
                 "ALTER TABLE nodes ADD COLUMN engine TEXT NOT NULL"
                 " DEFAULT 'singbox'"
             )
+        if "draining" not in node_cols:
+            # Stage 8: a draining node keeps serving the config it
+            # already rendered but is passed over for NEW renders —
+            # the honest minimum of draining (no session migration).
+            self.db.execute(
+                "ALTER TABLE nodes ADD COLUMN draining INTEGER"
+                " NOT NULL DEFAULT 0"
+            )
+        # Stage 8 gives edges an identity and a pulse: the name an
+        # edge reports under (its J4M_EDGE_NAME), and the liveness
+        # the heartbeat maintains on the row. Uniqueness of the name
+        # rides on an index, like the users table's late columns —
+        # NULLs (rows from the stage-4 inventory, which had no name)
+        # coexist freely.
+        edge_cols = [
+            r["name"]
+            for r in self.db.execute("PRAGMA table_info(edges)")
+        ]
+        if "name" not in edge_cols:
+            self.db.execute("ALTER TABLE edges ADD COLUMN name TEXT")
+        if "last_heartbeat" not in edge_cols:
+            self.db.execute(
+                "ALTER TABLE edges ADD COLUMN last_heartbeat REAL"
+            )
+        if "last_target_ok" not in edge_cols:
+            self.db.execute(
+                "ALTER TABLE edges ADD COLUMN last_target_ok INTEGER"
+            )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_name"
+            " ON edges(name)"
+        )
+        # The eye's witness, kept on the same row: the latest report
+        # (reachable?, latency, when), the current run of consecutive
+        # failures and when it began (the block verdict needs both a
+        # count and a span), whether the silence alarm has already
+        # fired for this quiet episode, and the verdict the state
+        # machine last settled on (transitions are events; the column
+        # is just the current value).
+        for col, ddl in (
+            ("eye_reachable", "ALTER TABLE edges ADD COLUMN"
+             " eye_reachable INTEGER"),
+            ("eye_latency_ms", "ALTER TABLE edges ADD COLUMN"
+             " eye_latency_ms REAL"),
+            ("eye_ts", "ALTER TABLE edges ADD COLUMN eye_ts REAL"),
+            ("eye_fail_streak", "ALTER TABLE edges ADD COLUMN"
+             " eye_fail_streak INTEGER NOT NULL DEFAULT 0"),
+            ("eye_streak_start", "ALTER TABLE edges ADD COLUMN"
+             " eye_streak_start REAL"),
+            ("eye_silence_fired", "ALTER TABLE edges ADD COLUMN"
+             " eye_silence_fired INTEGER NOT NULL DEFAULT 0"),
+            ("verdict", "ALTER TABLE edges ADD COLUMN verdict TEXT"),
+        ):
+            if col not in edge_cols:
+                self.db.execute(ddl)
+        # Rotation: an edge row becomes an endpoint the core can
+        # render from — host + the three public ports — plus the
+        # segment it serves and its role in that segment (active,
+        # standby, or burned: rotated away from, never auto-selected
+        # again), and when this edge was last rotated away from
+        # (the rotation cooldown is read off these timestamps).
+        for col, ddl in (
+            ("host", "ALTER TABLE edges ADD COLUMN host TEXT"),
+            ("vless_port", "ALTER TABLE edges ADD COLUMN"
+             " vless_port INTEGER"),
+            ("hysteria2_port", "ALTER TABLE edges ADD COLUMN"
+             " hysteria2_port INTEGER"),
+            ("tuic_port", "ALTER TABLE edges ADD COLUMN"
+             " tuic_port INTEGER"),
+            ("segment", "ALTER TABLE edges ADD COLUMN segment TEXT"),
+            ("role", "ALTER TABLE edges ADD COLUMN role TEXT"),
+            ("last_rotated_at", "ALTER TABLE edges ADD COLUMN"
+             " last_rotated_at REAL"),
+        ):
+            if col not in edge_cols:
+                self.db.execute(ddl)
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -718,14 +849,80 @@ class Core:
                 return r["ts"]
         return None
 
+    def _seed_edge_assignments(self):
+        """Stage 8's bridge from the env-configured world: the env
+        edge becomes the green segment's first assigned edge row, so
+        rendering — which from now on resolves the segment's
+        ASSIGNED edge — produces byte-identical output until a
+        rotation actually happens. Runs once: as soon as any edge
+        row carries a host, registration has taken over and the env
+        is never seeded again. Caller holds the lock (init)."""
+        row = self.db.execute(
+            "SELECT COUNT(*) AS c FROM edges WHERE host IS NOT NULL"
+        ).fetchone()
+        if row["c"]:
+            return
+        self.db.execute(
+            "INSERT INTO edges (name, status, host, vless_port,"
+            " hysteria2_port, tuic_port, segment, role)"
+            " VALUES ('env-edge', 'active', ?, ?, ?, ?, 'green',"
+            " 'active')",
+            (self.edge.host, self.edge.vless_port,
+             self.edge.hysteria2_port, self.edge.tuic_port),
+        )
+        yellow = self.edge_yellow
+        if (yellow.host, yellow.vless_port, yellow.hysteria2_port,
+                yellow.tuic_port) != (
+                self.edge.host, self.edge.vless_port,
+                self.edge.hysteria2_port, self.edge.tuic_port):
+            self.db.execute(
+                "INSERT INTO edges (name, status, host, vless_port,"
+                " hysteria2_port, tuic_port, segment, role)"
+                " VALUES ('env-edge-yellow', 'active', ?, ?, ?, ?,"
+                " 'yellow', 'active')",
+                (yellow.host, yellow.vless_port,
+                 yellow.hysteria2_port, yellow.tuic_port),
+            )
+
+    def _assigned_edge(self, segment):
+        """The edge row a segment is currently assigned to: role
+        'active', status 'active', with a host to render. Caller
+        holds the lock."""
+        row = self.db.execute(
+            "SELECT * FROM edges WHERE segment = ? AND role = 'active'"
+            " AND status = 'active' AND host IS NOT NULL"
+            " ORDER BY id LIMIT 1",
+            (segment,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def _edge_for(self, segment):
-        """The client-facing edge endpoint for a zone. Green renders
-        the default edge; yellow renders its own endpoint, which —
-        field by field — falls back to the default edge until the
-        operator gives yellow an edge of its own (stage 6.5)."""
+        """The client-facing edge endpoint for a zone: the segment's
+        ASSIGNED edge (stage 8) when one is registered — its host
+        and public ports, with the TLS fields still from the env
+        endpoint, which remains the fallback when no assignment
+        exists. Yellow with no assignment of its own follows
+        GREEN's assignment, exactly as its env endpoint falls back
+        to green's (stage 6.5): the two zones share one physical
+        edge until the operator splits them, and a rotation of the
+        shared edge must carry both."""
         if segment == SEGMENT_YELLOW:
-            return self.edge_yellow
-        return self.edge
+            base = self.edge_yellow
+        else:
+            base = self.edge
+        row = self._assigned_edge(segment)
+        if row is None and segment == SEGMENT_YELLOW:
+            row = self._assigned_edge(SEGMENT_GREEN)
+        if row is None:
+            return base
+        return EdgeEndpoint(
+            host=row["host"],
+            vless_port=row["vless_port"] or base.vless_port,
+            hysteria2_port=row["hysteria2_port"] or base.hysteria2_port,
+            tuic_port=row["tuic_port"] or base.tuic_port,
+            tls_server_name=base.tls_server_name,
+            allow_insecure=base.allow_insecure,
+        )
 
     def _access_edge(self, user):
         """The endpoint one user's config points at: their segment's
@@ -954,13 +1151,16 @@ class Core:
 
     def _active_engine(self):
         """The engine whose protocol set subscriptions render from:
-        the first active node's engine. With no node registered yet
-        (a fresh core), the default engine — sing-box, the front
-        engine — applies. Caller must hold the lock.
+        the first active node's engine. Draining nodes are passed
+        over (stage 8): they keep serving what they already
+        rendered but win no new renders. With no eligible node
+        registered yet (a fresh core), the default engine —
+        sing-box, the front engine — applies. Caller must hold
+        the lock.
         """
         row = self.db.execute(
             "SELECT engine FROM nodes WHERE status = 'active'"
-            " ORDER BY id LIMIT 1"
+            " AND draining = 0 ORDER BY id LIMIT 1"
         ).fetchone()
         if row is not None and row["engine"] in ENGINE_PROTOCOLS:
             return row["engine"]
@@ -1082,17 +1282,26 @@ class Core:
                 " WHERE u.status = 'active' ORDER BY c.user_id"
             ).fetchall()
             engine = None
+            draining = False
             if node_name:
                 nrow = self.db.execute(
-                    "SELECT engine FROM nodes WHERE name = ?",
+                    "SELECT engine, draining FROM nodes"
+                    " WHERE name = ?",
                     (node_name,),
                 ).fetchone()
-                if nrow is not None and nrow["engine"] in ENGINE_PROTOCOLS:
-                    engine = nrow["engine"]
+                if nrow is not None:
+                    draining = bool(nrow["draining"])
+                    if nrow["engine"] in ENGINE_PROTOCOLS:
+                        engine = nrow["engine"]
             if engine is None:
                 engine = self._active_engine()
             return 200, {
                 "engine": engine,
+                # The named node's own draining flag (stage 8): the
+                # agent is TOLD it is draining — it keeps serving
+                # this config; the core simply stops choosing it
+                # for new renders.
+                "draining": draining,
                 "edge": {
                     "host": self.edge.host,
                     "vless_port": self.edge.vless_port,
@@ -1162,6 +1371,289 @@ class Core:
                 "SELECT * FROM edges ORDER BY id"
             ).fetchall()
             return 200, {"edges": [dict(r) for r in rows]}
+
+    # -- detection: edge liveness (stage 8) ---------------------------
+    # The design's detection rule (notebook 4.12): a block verdict
+    # needs two independent witnesses — the edge's own pulse (is it
+    # alive?) and the Iran eye (can Iran reach it?). This section is
+    # the pulse half. Liveness lives on the edge's row, keyed by the
+    # name the edge reports under; an edge that has never been heard
+    # from has no row until its first heartbeat or registration.
+
+    def _edge_row_by_name(self, name):
+        """The edge row an edge reports under, or None. Caller holds
+        the lock."""
+        row = self.db.execute(
+            "SELECT * FROM edges WHERE name = ?", (name,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def edge_heartbeat(self, name, target_ok):
+        """One pulse from an edge. Creates the edge's row on first
+        contact (a heartbeat is a registration of existence — the
+        operator-facing inventory row, with host and role, is filled
+        in through the admin API). Freshness is judged by the core's
+        own clock at receipt: an edge cannot make itself look alive
+        by lying about the time."""
+        with self.lock:
+            t = now()
+            row = self._edge_row_by_name(name)
+            if row is None:
+                cur = self.db.execute(
+                    "INSERT INTO edges (name, status, last_heartbeat,"
+                    " last_target_ok) VALUES (?, 'active', ?, ?)",
+                    (name, t, 1 if target_ok else 0),
+                )
+                edge_id = cur.lastrowid
+            else:
+                edge_id = row["id"]
+                self.db.execute(
+                    "UPDATE edges SET last_heartbeat = ?,"
+                    " last_target_ok = ? WHERE id = ?",
+                    (t, 1 if target_ok else 0, edge_id),
+                )
+            row = self._evaluate_edge(self._edge_row_by_name(name), t)
+            self.db.commit()
+            return 200, {"ok": True, "edge": row["name"],
+                         "verdict": row["verdict"]}
+
+    def eye_report(self, name, reachable, latency_ms=None):
+        """One reachability report from the Iran eye about one edge.
+        The eye is a witness, not a judge: it says only "from here,
+        this edge answered / did not answer". The verdict — and
+        anything that follows from it — is the core's. Reports about
+        edges the core has never heard of are refused: a typo'd name
+        on the eye must fail loudly, not silently witness nothing."""
+        with self.lock:
+            t = now()
+            row = self._edge_row_by_name(name)
+            if row is None:
+                return 404, {"error": "unknown edge"}
+            if reachable:
+                streak, streak_start = 0, None
+            else:
+                streak = (row.get("eye_fail_streak") or 0) + 1
+                streak_start = row.get("eye_streak_start")
+                if streak == 1 or streak_start is None:
+                    streak_start = t
+            self.db.execute(
+                "UPDATE edges SET eye_reachable = ?,"
+                " eye_latency_ms = ?, eye_ts = ?,"
+                " eye_fail_streak = ?, eye_streak_start = ?,"
+                " eye_silence_fired = 0 WHERE id = ?",
+                (1 if reachable else 0, latency_ms, t, streak,
+                 streak_start, row["id"]),
+            )
+            row = self._evaluate_edge(self._edge_row_by_name(name), t)
+            self.db.commit()
+            return 200, {"ok": True, "edge": row["name"],
+                         "verdict": row["verdict"]}
+
+    def _verdict_of(self, row, t):
+        """The state machine's current read of one edge (stage 8).
+        Caller holds the lock. States:
+            unknown — never heard from;
+            ok      — pulse fresh, the eye (if it reports) reaches it;
+            suspect — the eye is failing, but not yet long or often
+                      enough to call it a block;
+            blocked — the eye has failed EYE_BLOCK_REPORTS times in
+                      a row over at least EYE_BLOCK_SPAN_SECONDS
+                      WHILE the pulse stayed fresh: alive, but
+                      unreachable from Iran — blocked, not broken;
+            down    — pulse stale past three report intervals:
+                      broken or silent, which is never read as a
+                      block (a dead edge cannot be "blocked", and a
+                      silent eye cannot convict one either)."""
+        if row.get("last_heartbeat") is None:
+            return "unknown"
+        if t - row["last_heartbeat"] > EDGE_STALE_SECONDS:
+            return "down"
+        streak = row.get("eye_fail_streak") or 0
+        if streak > 0:
+            start = row.get("eye_streak_start")
+            if (
+                streak >= EYE_BLOCK_REPORTS
+                and start is not None
+                and t - start >= EYE_BLOCK_SPAN_SECONDS
+            ):
+                return "blocked"
+            return "suspect"
+        return "ok"
+
+    def _evaluate_edge(self, row, t):
+        """Settle one edge's verdict at time t: record the transition
+        as an audit event when the state changes, raise the
+        eye-silence alarm (once per quiet episode) when a known eye
+        has gone quiet, and — on a transition INTO blocked — attempt
+        the rotation. Returns the fresh row. Caller holds the lock
+        and commits."""
+        new_verdict = self._verdict_of(row, t)
+        old_verdict = row.get("verdict") or "unknown"
+        if new_verdict != old_verdict:
+            self.db.execute(
+                "UPDATE edges SET verdict = ? WHERE id = ?",
+                (new_verdict, row["id"]),
+            )
+            self._event("edge_verdict", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "from": old_verdict, "to": new_verdict,
+            })
+            row = {**row, "verdict": new_verdict}
+            if new_verdict == "blocked":
+                self._maybe_rotate(row, t)
+        eye_ts = row.get("eye_ts")
+        if (
+            eye_ts is not None
+            and t - eye_ts > EYE_SILENCE_SECONDS
+            and not row.get("eye_silence_fired")
+        ):
+            self.db.execute(
+                "UPDATE edges SET eye_silence_fired = 1 WHERE id = ?",
+                (row["id"],),
+            )
+            self._event("eye_silent", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "silent_seconds": round(t - eye_ts, 1),
+            })
+        fresh = self.db.execute(
+            "SELECT * FROM edges WHERE id = ?", (row["id"],)
+        ).fetchone()
+        return dict(fresh) if fresh else row
+
+    def _maybe_rotate(self, row, t):
+        """The rotation itself (stage 8), attempted the moment a
+        segment's ACTIVE edge earns a blocked verdict. The segment's
+        assignment moves to a registered standby for the same
+        segment that is itself alive (fresh pulse — rotating onto a
+        corpse is not a rescue); the blocked edge is marked burned
+        and is never auto-selected again. Rendering follows the
+        assignment, so every permanent link re-renders onto the new
+        host on its next fetch and users migrate without knowing.
+
+        Restraint, by design: with no live standby the core changes
+        nothing and raises an urgent event instead (a rotation to
+        nowhere would be worse than the block); and rotations are
+        damped to one per segment per cooldown window, recorded on
+        the rotated-away edge's last_rotated_at. Caller holds the
+        lock and commits."""
+        if row.get("role") != "active" or not row.get("segment"):
+            return
+        segment = row["segment"]
+        standby = self.db.execute(
+            "SELECT * FROM edges WHERE segment = ?"
+            " AND role = 'standby' AND status = 'active'"
+            " AND host IS NOT NULL AND last_heartbeat IS NOT NULL"
+            " AND last_heartbeat >= ? ORDER BY id LIMIT 1",
+            (segment, t - EDGE_STALE_SECONDS),
+        ).fetchone()
+        if standby is None:
+            self._event("edge_rotation_urgent", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "segment": segment, "reason": "no_live_standby",
+            })
+            return
+        last = self.db.execute(
+            "SELECT MAX(last_rotated_at) AS m FROM edges"
+            " WHERE segment = ?",
+            (segment,),
+        ).fetchone()["m"]
+        if last is not None and t - last < ROTATION_COOLDOWN_SECONDS:
+            self._event("edge_rotation_deferred", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "segment": segment, "reason": "cooldown",
+                "standby": standby["name"],
+            })
+            return
+        self.db.execute(
+            "UPDATE edges SET role = 'active' WHERE id = ?",
+            (standby["id"],),
+        )
+        self.db.execute(
+            "UPDATE edges SET role = 'burned', last_rotated_at = ?"
+            " WHERE id = ?",
+            (t, row["id"]),
+        )
+        self._event("edge_rotated", {
+            "segment": segment,
+            "from_edge": row.get("name"), "from_edge_id": row["id"],
+            "to_edge": standby["name"], "to_edge_id": standby["id"],
+        })
+
+    def _edge_view(self, row, t):
+        """One edge as the panel and the admin API show it: the row,
+        plus the computed liveness. Caller holds the lock."""
+        view = dict(row)
+        beat = view.get("last_heartbeat")
+        view["heartbeat_age_seconds"] = (
+            None if beat is None else round(t - beat, 1))
+        view["alive"] = bool(
+            beat is not None and t - beat <= EDGE_STALE_SECONDS)
+        eye_ts = view.get("eye_ts")
+        view["eye_age_seconds"] = (
+            None if eye_ts is None else round(t - eye_ts, 1))
+        view["eye_silent"] = bool(
+            eye_ts is not None and t - eye_ts > EYE_SILENCE_SECONDS)
+        view["verdict"] = self._verdict_of(view, t)
+        return view
+
+    def admin_edges(self):
+        """The stage-8 fleet view: every edge with liveness, eye
+        state and verdict, plus the nodes' last heartbeats (from
+        the existing node heartbeat events — the same scan the
+        dashboard does). Reading evaluates the state machine first,
+        so a verdict that ripened since the last report — a pulse
+        that went stale, a silence that crossed its line — is
+        settled and audited here, not left waiting for traffic."""
+        with self.lock:
+            t = now()
+            rows = [
+                self._evaluate_edge(dict(r), t)
+                for r in self.db.execute(
+                    "SELECT * FROM edges ORDER BY id"
+                ).fetchall()
+            ]
+            self.db.commit()
+            last_beat = {}
+            for r in self.db.execute(
+                "SELECT ts, payload FROM events"
+                " WHERE kind = 'node_heartbeat' ORDER BY ts DESC"
+                " LIMIT 500"
+            ).fetchall():
+                name = json.loads(r["payload"]).get("node")
+                if name is not None and name not in last_beat:
+                    last_beat[name] = r["ts"]
+            nodes = [
+                {"name": name, "last_heartbeat": ts}
+                for name, ts in sorted(last_beat.items())
+            ]
+            assignments = {}
+            for segment in SEGMENTS:
+                assigned = self._assigned_edge(segment)
+                assignments[segment] = (
+                    assigned["name"] if assigned else None)
+            recent_kinds = (
+                "edge_verdict", "edge_rotated",
+                "edge_rotation_urgent", "edge_rotation_deferred",
+                "eye_silent",
+            )
+            marks = ",".join("?" for _ in recent_kinds)
+            recent = [
+                {"ts": r["ts"], "kind": r["kind"],
+                 "payload": json.loads(r["payload"])}
+                for r in self.db.execute(
+                    f"SELECT ts, kind, payload FROM events"
+                    f" WHERE kind IN ({marks})"
+                    " ORDER BY ts DESC LIMIT 20",
+                    recent_kinds,
+                ).fetchall()
+            ]
+            return 200, {
+                "edges": [self._edge_view(r, t) for r in rows],
+                "nodes": nodes,
+                "assignments": assignments,
+                "events": recent,
+                "stale_after_seconds": EDGE_STALE_SECONDS,
+            }
 
     def set_node_engine(self, node_id, engine):
         """The engine toggle (stage 6). One field on the node row —
@@ -1364,6 +1856,132 @@ class Core:
         )
         self._event("credentials_rotated",
                     {"user_id": user_id, "reason": reason})
+
+    def upsert_edge(self, name, host, vless_port=None,
+                    hysteria2_port=None, tuic_port=None,
+                    segment=None, role=None):
+        """Register (or update) an edge as a renderable endpoint
+        (stage 8): name, host, the three public ports, the segment
+        it serves and its role there. Naming an edge 'active' for a
+        segment demotes that segment's previous active edge to
+        standby — a segment has exactly one active edge, always."""
+        for label, port in (("vless_port", vless_port),
+                            ("hysteria2_port", hysteria2_port),
+                            ("tuic_port", tuic_port)):
+            if port is not None and (
+                    not isinstance(port, int)
+                    or isinstance(port, bool)
+                    or not 1 <= port <= 65535):
+                return 400, {"error": f"{label} must be a port number"}
+        if segment is not None and segment not in SEGMENTS:
+            return 400, {"error": "unknown segment"}
+        if role is not None and role not in (
+                "active", "standby", "burned"):
+            return 400, {"error": "unknown role"}
+        if role == "active" and not segment:
+            return 400, {
+                "error": "an active edge needs a segment"}
+        with self.lock:
+            row = self._edge_row_by_name(name)
+            created = row is None
+            if created:
+                cur = self.db.execute(
+                    "INSERT INTO edges (name, status) VALUES"
+                    " (?, 'active')",
+                    (name,),
+                )
+                edge_id = cur.lastrowid
+            else:
+                edge_id = row["id"]
+            self.db.execute(
+                "UPDATE edges SET host = ?, vless_port = ?,"
+                " hysteria2_port = ?, tuic_port = ?, segment = ?,"
+                " role = ? WHERE id = ?",
+                (host, vless_port, hysteria2_port, tuic_port,
+                 segment, role, edge_id),
+            )
+            if role == "active":
+                self.db.execute(
+                    "UPDATE edges SET role = 'standby'"
+                    " WHERE segment = ? AND role = 'active'"
+                    " AND status = 'active' AND id != ?",
+                    (segment, edge_id),
+                )
+            self._event("edge_updated", {
+                "edge_id": edge_id, "name": name,
+                "segment": segment, "role": role,
+                "created": created,
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return (201 if created else 200), {"edge": dict(row)}
+
+    def set_edge_role(self, edge_id, role):
+        """Move one edge between roles by hand (stage 8): the
+        operator's manual override of the assignment — promote a
+        standby, park an active edge, mark one burned. Making an
+        edge active demotes the segment's previous active edge to
+        standby, exactly as registration does."""
+        if role not in ("active", "standby", "burned"):
+            return 400, {"error": "unknown role"}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such edge"}
+            if role == "active" and not row["segment"]:
+                return 400, {
+                    "error": "an active edge needs a segment"}
+            if role == "active":
+                self.db.execute(
+                    "UPDATE edges SET role = 'standby'"
+                    " WHERE segment = ? AND role = 'active'"
+                    " AND status = 'active' AND id != ?",
+                    (row["segment"], edge_id),
+                )
+            self.db.execute(
+                "UPDATE edges SET role = ? WHERE id = ?",
+                (role, edge_id),
+            )
+            self._event("edge_role_changed", {
+                "edge_id": edge_id, "name": row["name"],
+                "segment": row["segment"], "role": role,
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return 200, {"edge": dict(row)}
+
+    def set_node_draining(self, node_id, draining):
+        """Set or clear a node's draining flag (stage 8). Draining
+        is deliberately shallow: the node keeps serving the config
+        it already rendered — nobody connected through it is cut —
+        but the core passes it over when choosing the engine for
+        NEW renders, and the node is told the flag on its next
+        config fetch. No session migration is promised or faked."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such node"}
+            self.db.execute(
+                "UPDATE nodes SET draining = ? WHERE id = ?",
+                (1 if draining else 0, node_id),
+            )
+            self._event("node_draining_set", {
+                "node_id": node_id, "name": row["name"],
+                "draining": bool(draining),
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            return 200, {"node": dict(row)}
 
     def revoke_edge(self, edge_id):
         """Marks an edge revoked in the inventory and writes the
@@ -1701,10 +2319,17 @@ class Core:
             }
 
 
-def make_handler(core, api_tokens):
+def make_handler(core, api_tokens, eye_token=None):
     if isinstance(api_tokens, str):
         api_tokens = {api_tokens}
     bearer_values = {f"Bearer {t}" for t in api_tokens if t}
+    # The eye's credential stands apart from the API tokens: it
+    # authorises POST /eye/report and nothing else, and no API token
+    # authorises that route. The eye is a phone in someone else's
+    # pocket; its compromise must buy an attacker exactly one thing —
+    # lying about reachability — and even that only feeds a verdict
+    # that also needs the edge's own pulse to agree.
+    eye_bearer = f"Bearer {eye_token}" if eye_token else None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1801,6 +2426,9 @@ def make_handler(core, api_tokens):
             if parts == ["admin", "live"]:
                 code, obj = core.live_view()
                 return self._send(code, obj)
+            if parts == ["admin", "edges"]:
+                code, obj = core.admin_edges()
+                return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
@@ -1832,13 +2460,37 @@ def make_handler(core, api_tokens):
             return self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            path = urlparse(self.path).path
+            parts = [p for p in path.split("/") if p]
+            if path == "/eye/report":
+                # The eye's route, on the eye's credential alone.
+                if eye_bearer is None or \
+                        self.headers.get("Authorization") != eye_bearer:
+                    return self._send(401, {"error": "unauthorized"})
+                body = self._body()
+                if body is None:
+                    return self._send(400, {"error": "invalid json"})
+                edge = body.get("edge")
+                reachable = body.get("reachable")
+                latency = body.get("latency_ms")
+                if not isinstance(edge, str) or not edge \
+                        or not isinstance(reachable, bool):
+                    return self._send(
+                        400, {"error": "edge and reachable required"})
+                if latency is not None and (
+                        not isinstance(latency, (int, float))
+                        or isinstance(latency, bool)):
+                    return self._send(
+                        400, {"error": "latency_ms must be a number"})
+                code, obj = core.eye_report(
+                    edge, reachable,
+                    None if latency is None else float(latency))
+                return self._send(code, obj)
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "invalid json"})
-            path = urlparse(self.path).path
-            parts = [p for p in path.split("/") if p]
             if (
                 len(parts) == 3
                 and parts[0] == "nodes"
@@ -1956,6 +2608,23 @@ def make_handler(core, api_tokens):
                 code, obj = core.create_node(name, segment_id)
                 return self._send(code, obj)
             if path == "/admin/edges":
+                if "name" in body:
+                    # Stage 8: register/update a renderable edge.
+                    name = body.get("name")
+                    host = body.get("host")
+                    if not isinstance(name, str) or not name \
+                            or not isinstance(host, str) or not host:
+                        return self._send(
+                            400, {"error": "name and host required"})
+                    code, obj = core.upsert_edge(
+                        name, host,
+                        vless_port=body.get("vless_port"),
+                        hysteria2_port=body.get("hysteria2_port"),
+                        tuic_port=body.get("tuic_port"),
+                        segment=body.get("segment"),
+                        role=body.get("role"),
+                    )
+                    return self._send(code, obj)
                 node_id = body.get("node_id")
                 address = body.get("address")
                 if not isinstance(node_id, int) or not address:
@@ -1964,6 +2633,30 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.register_edge(node_id, address)
                 return self._send(code, obj)
+            if len(parts) == 4 and parts[:2] == ["admin", "nodes"] \
+                    and parts[3] == "draining":
+                try:
+                    node_id = int(parts[2])
+                except ValueError:
+                    return self._send(404, {"error": "no such node"})
+                draining = body.get("draining")
+                if not isinstance(draining, bool):
+                    return self._send(
+                        400, {"error": "draining must be a boolean"})
+                code, obj = core.set_node_draining(node_id, draining)
+                return self._send(code, obj)
+            if len(parts) == 4 and parts[:2] == ["admin", "edges"] \
+                    and parts[3] == "role":
+                try:
+                    edge_id = int(parts[2])
+                except ValueError:
+                    return self._send(404, {"error": "no such edge"})
+                role = body.get("role")
+                if not isinstance(role, str):
+                    return self._send(
+                        400, {"error": "role required"})
+                code, obj = core.set_edge_role(edge_id, role)
+                return self._send(code, obj)
             if path == "/edges/stats":
                 edge = body.get("edge")
                 conns = body.get("connections")
@@ -1971,6 +2664,15 @@ def make_handler(core, api_tokens):
                     return self._send(
                         400, {"error": "edge and connections required"})
                 code, obj = core.ingest_edge_stats(edge, conns)
+                return self._send(code, obj)
+            if path == "/edges/heartbeat":
+                edge = body.get("edge")
+                target_ok = body.get("target_ok")
+                if not isinstance(edge, str) or not edge \
+                        or not isinstance(target_ok, bool):
+                    return self._send(
+                        400, {"error": "edge and target_ok required"})
+                code, obj = core.edge_heartbeat(edge, target_ok)
                 return self._send(code, obj)
             if path == "/nodes/heartbeat":
                 name = body.get("node")
@@ -2025,6 +2727,9 @@ def main():
     edge_token = os.environ.get("J4M_CORE_EDGE_TOKEN")
     if edge_token:
         api_tokens.add(edge_token)
+    # The eye's credential (stage 8) is deliberately NOT an API
+    # token: it reaches the one collector route and nothing else.
+    eye_token = os.environ.get("J4M_CORE_EYE_TOKEN")
     db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))
@@ -2046,7 +2751,8 @@ def main():
                     pass  # a failed pass is recorded by the checker
                 time.sleep(watch_hours * 3600)
         threading.Thread(target=_watch, daemon=True).start()
-    server = ThreadingHTTPServer((host, port), make_handler(core, api_tokens))
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(core, api_tokens, eye_token))
     print(f"J4M core listening on {host}:{port} (db: {db_path})")
     server.serve_forever()
 

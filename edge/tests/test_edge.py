@@ -196,6 +196,27 @@ class EdgeStatsReportTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             cls.proc.kill()
 
+    def test_heartbeat_is_posted_without_any_connections(self):
+        # Stage 8: the pulse goes out on the report cadence even
+        # when the edge has forwarded nothing at all — a silent edge
+        # is a signal, so the edge must speak when it has nothing
+        # else to say. The echo target is up, so target_ok is true.
+        import json
+        deadline = time.time() + 10
+        beats = []
+        while time.time() < deadline:
+            beats = [
+                json.loads(p["body"]) for p in self.core.posts
+                if p["path"] == "/edges/heartbeat"
+            ]
+            if beats:
+                break
+            time.sleep(0.2)
+        self.assertTrue(beats, "the edge sent no heartbeat")
+        beat = beats[-1]
+        self.assertEqual(beat["edge"], "edge-test")
+        self.assertIs(beat["target_ok"], True)
+
     def test_connection_is_reported_with_door_and_source(self):
         import json
         with socket.create_connection(
