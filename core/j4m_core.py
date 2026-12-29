@@ -1334,9 +1334,10 @@ class Core:
         rendered by the very path /sub/ serves — so what the bot
         hands over in the chat is exactly what a subscription fetch
         would return this minute, against the CURRENT edge
-        assignment — plus their subscription token and every live
-        edge host, so the bot can spell the same subscription URL
-        on each edge's address.
+        assignment — plus their subscription token and the ONE
+        edge the subscription is spelled on: the segment's
+        assigned (active) edge, the very edge the configs render
+        against.
 
         Why this exists: a subscription URL hangs off ONE edge's
         address, and an update travels that same address. When the
@@ -1344,9 +1345,15 @@ class Core:
         configs can never arrive (proven live, 29 Dec 2026: the
         user tapped update and got nothing, because the fetch
         itself crossed the dead edge). Telegram is a second road
-        that no edge outage closes, and a subscription spelled on
-        every live edge's address keeps one working fetch path per
-        edge. 404 when the account is unbound."""
+        that no edge outage closes.
+
+        One link, active edge only (Amir's rule, 29 Dec 2026):
+        an earlier version of this payload carried every live
+        edge host so the bot could spell the URL on each address;
+        Amir rejected that the same night — a user gets exactly
+        one subscription link, on the active edge. Standby edges
+        are internal rotation stock and are never spelled to a
+        user. 404 when the account is unbound."""
         with self.lock:
             user = self._user_by_telegram(telegram_id)
             if user is None:
@@ -1354,19 +1361,18 @@ class Core:
             token = self._live_token(
                 "subscriptions", "user_id", user["id"]
             )
-            # The eye's live-edge rule, reused verbatim: a host to
-            # render on, status active, not burned. The segment's
-            # assigned (role 'active') edge sorts first; the rest
-            # follow by registration order.
-            rows = self.db.execute(
-                "SELECT name, host FROM edges"
-                " WHERE host IS NOT NULL AND status = 'active'"
-                " AND (role IS NULL OR role != 'burned')"
-                " ORDER BY (role = 'active') DESC, id"
-            ).fetchall()
-            edges = [
-                {"name": r["name"], "host": r["host"]} for r in rows
-            ]
+            # The segment's assigned edge — the same row
+            # _assigned_edge resolves for rendering, with yellow
+            # following green's assignment exactly as _edge_for
+            # falls back. At most one edge is ever carried.
+            row = self._assigned_edge(user["segment"])
+            if row is None and user["segment"] == SEGMENT_YELLOW:
+                row = self._assigned_edge(SEGMENT_GREEN)
+            edges = (
+                [{"name": row["name"], "host": row["host"]}]
+                if row
+                else []
+            )
         configs = []
         if token:
             # Rendered outside the lock: get_subscription takes it

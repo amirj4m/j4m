@@ -598,9 +598,10 @@ class CoreTest(unittest.TestCase):
     # A subscription URL hangs off one edge's address, and an update
     # travels that same address: when the edge dies for a user, the
     # update dies with it (proven live, 29 Dec 2026). The delivery
-    # endpoint hands the bot the user's CURRENT render plus every
-    # live edge host, so the bot can deliver in-chat and spell the
-    # same subscription URL on each edge's address.
+    # endpoint hands the bot the user's CURRENT render plus the ONE
+    # edge the subscription is spelled on — the segment's assigned
+    # (active) edge. Amir's rule (29 Dec 2026): one link, active
+    # edge only; standby edges are never spelled to a user.
 
     def bind_for_delivery(self, tid, root_name):
         root = self.make_root(root_name)
@@ -644,15 +645,21 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(delivery["configs"])
         self.assertEqual(delivery["configs"], self.decode_bundle(bundle64))
-        # The seeded env edge is live, so its host is spelled out.
+        # The segment's assigned edge is the one spelled host —
+        # exactly one, and the very host the configs render
+        # against (a sibling test may have rotated the assignment;
+        # the rule is the identity, not a fixed address).
         hosts = [e["host"] for e in delivery["edges"]]
-        self.assertIn(EDGE_HOST, hosts)
+        self.assertEqual(len(hosts), 1)
+        self.assertIn(f"@{hosts[0]}", delivery["configs"][0])
 
-    def test_telegram_delivery_spells_every_live_edge(self):
+    def test_telegram_delivery_spells_only_the_assigned_edge(self):
         obj = self.bind_for_delivery(910102, "Root DL2")
         token = obj["links"]["subscription"]
-        # A second live edge registers; the delivery must carry the
-        # SAME token's hosts — two fetch roads, one subscription.
+        # A second edge registers as standby; the delivery must
+        # still carry ONLY the assigned (active) edge's host —
+        # one subscription, one address (Amir's rule, 29 Dec
+        # 2026). The standby is rotation stock, never spelled.
         code, edge = self.call("POST", "/admin/edges", {
             "name": "edge-two", "host": "198.51.100.7",
             "vless_port": 443, "hysteria2_port": 443,
@@ -663,8 +670,9 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(code, 200, delivery)
         self.assertEqual(delivery["subscription"], token)
         hosts = [e["host"] for e in delivery["edges"]]
-        self.assertIn(EDGE_HOST, hosts)
-        self.assertIn("198.51.100.7", hosts)
+        self.assertEqual(len(hosts), 1)
+        self.assertIn(f"@{hosts[0]}", delivery["configs"][0])
+        self.assertNotIn("198.51.100.7", hosts)
 
     def test_telegram_delivery_follows_the_current_assignment(self):
         # Promote a standby edge: the delivered configs must point
@@ -688,8 +696,10 @@ class CoreTest(unittest.TestCase):
             self.assertIn("@203.0.113.9", link)
         code, bundle64 = self.fetch_sub(token)
         self.assertEqual(delivery["configs"], self.decode_bundle(bundle64))
-        # The segment's assigned edge sorts first in the list.
-        self.assertEqual(delivery["edges"][0]["host"], "203.0.113.9")
+        # The one spelled edge is the segment's new assignment.
+        self.assertEqual(
+            [e["host"] for e in delivery["edges"]], ["203.0.113.9"]
+        )
 
     # -- stage 9: the eye-token handout (public eye release) -----------
     # The published eye app ships with no token inside it; its
