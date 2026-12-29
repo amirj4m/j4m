@@ -20,6 +20,11 @@ Environment:
     J4M_CORE_EDGE_TOKEN  optional fourth bearer token, issued to the
                      edges for their stats reports (concurrency
                      counting); one fleet credential in v1
+    J4M_CORE_EYE_TOKEN   optional dedicated bearer token for the Iran
+                     eye's reports (stage 8). It authorises exactly
+                     one route, POST /eye/report, and nothing else:
+                     the eye is a phone in someone else's pocket, so
+                     its credential buys the least the system can sell
     J4M_DOOR_BASE_PORT / J4M_DOOR_BLOCKS  the per-user door range on
                      the edge (default: 300 blocks from 20000)
     J4M_MAX_DISTINCT_IPS  the concurrency ceiling: distinct source
@@ -122,6 +127,23 @@ Node-facing routes (used by node_agent, stage 3):
     POST /nodes/heartbeat   {"node": "<name>", "engine": "<engine>"}
                             — recorded as an event; the panel (stage 7)
                             will read liveness from these.
+
+Detection and rotation routes (stage 8):
+
+    POST /edges/heartbeat   {"edge": "<name>", "ts": ..., "target_ok":
+                            bool} — the edge's pulse, on its report
+                            cadence, sent even with no connections to
+                            report. Liveness lands on the edge's row
+                            (keyed by the name it reports under), not
+                            in the event log: a pulse every minute
+                            forever is state, not history.
+    POST /eye/report        {"edge": "<name>", "reachable": bool,
+                            "latency_ms": ..., "ts": ...} — the Iran
+                            eye's reachability verdict on one edge.
+                            Authorised by J4M_CORE_EYE_TOKEN only.
+    GET  /admin/edges       every edge with its liveness, eye state,
+                            verdict and role, the per-segment active
+                            assignment, and node last-heartbeats.
 
 Engine toggle (stage 6):
 
@@ -237,6 +259,16 @@ BREACH_GRACE_SECONDS = float(
     os.environ.get("J4M_BREACH_GRACE_SECONDS", "300"))
 #: Breaches inside a week that escalate rotation into revocation.
 BREACH_STRIKES_TO_REVOKE = 3
+
+# Detection (stage 8): the edge heartbeat cadence the core expects,
+# and how long without one before an edge reads as down — broken or
+# silent, which is a different story from blocked (a blocked edge is
+# alive and saying so; see the verdict section of the Core class).
+EDGE_REPORT_INTERVAL_SECONDS = float(
+    os.environ.get("J4M_EDGE_REPORT_SECONDS", "60"))
+EDGE_STALE_SECONDS = float(
+    os.environ.get(
+        "J4M_EDGE_STALE_SECONDS", str(3 * EDGE_REPORT_INTERVAL_SECONDS)))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -569,6 +601,30 @@ class Core:
                 "ALTER TABLE nodes ADD COLUMN engine TEXT NOT NULL"
                 " DEFAULT 'singbox'"
             )
+        # Stage 8 gives edges an identity and a pulse: the name an
+        # edge reports under (its J4M_EDGE_NAME), and the liveness
+        # the heartbeat maintains on the row. Uniqueness of the name
+        # rides on an index, like the users table's late columns —
+        # NULLs (rows from the stage-4 inventory, which had no name)
+        # coexist freely.
+        edge_cols = [
+            r["name"]
+            for r in self.db.execute("PRAGMA table_info(edges)")
+        ]
+        if "name" not in edge_cols:
+            self.db.execute("ALTER TABLE edges ADD COLUMN name TEXT")
+        if "last_heartbeat" not in edge_cols:
+            self.db.execute(
+                "ALTER TABLE edges ADD COLUMN last_heartbeat REAL"
+            )
+        if "last_target_ok" not in edge_cols:
+            self.db.execute(
+                "ALTER TABLE edges ADD COLUMN last_target_ok INTEGER"
+            )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_name"
+            " ON edges(name)"
+        )
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -1162,6 +1218,104 @@ class Core:
                 "SELECT * FROM edges ORDER BY id"
             ).fetchall()
             return 200, {"edges": [dict(r) for r in rows]}
+
+    # -- detection: edge liveness (stage 8) ---------------------------
+    # The design's detection rule (notebook 4.12): a block verdict
+    # needs two independent witnesses — the edge's own pulse (is it
+    # alive?) and the Iran eye (can Iran reach it?). This section is
+    # the pulse half. Liveness lives on the edge's row, keyed by the
+    # name the edge reports under; an edge that has never been heard
+    # from has no row until its first heartbeat or registration.
+
+    def _edge_row_by_name(self, name):
+        """The edge row an edge reports under, or None. Caller holds
+        the lock."""
+        row = self.db.execute(
+            "SELECT * FROM edges WHERE name = ?", (name,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def edge_heartbeat(self, name, target_ok):
+        """One pulse from an edge. Creates the edge's row on first
+        contact (a heartbeat is a registration of existence — the
+        operator-facing inventory row, with host and role, is filled
+        in through the admin API). Freshness is judged by the core's
+        own clock at receipt: an edge cannot make itself look alive
+        by lying about the time."""
+        with self.lock:
+            t = now()
+            row = self._edge_row_by_name(name)
+            if row is None:
+                cur = self.db.execute(
+                    "INSERT INTO edges (name, status, last_heartbeat,"
+                    " last_target_ok) VALUES (?, 'active', ?, ?)",
+                    (name, t, 1 if target_ok else 0),
+                )
+                edge_id = cur.lastrowid
+            else:
+                edge_id = row["id"]
+                self.db.execute(
+                    "UPDATE edges SET last_heartbeat = ?,"
+                    " last_target_ok = ? WHERE id = ?",
+                    (t, 1 if target_ok else 0, edge_id),
+                )
+            self.db.commit()
+            row = self._edge_row_by_name(name)
+            return 200, {"ok": True, "edge": row["name"],
+                         "verdict": self._verdict_of(row, t)}
+
+    def _verdict_of(self, row, t):
+        """The state machine's current read of one edge (stage 8).
+        Caller holds the lock. States: "unknown" (never heard from),
+        "ok" (pulse fresh), "down" (pulse stale past three report
+        intervals — broken or silent; silence is never read as a
+        block). The eye-driven states ("suspect", "blocked") join
+        this machine with the eye collector."""
+        if row.get("last_heartbeat") is None:
+            return "unknown"
+        if t - row["last_heartbeat"] > EDGE_STALE_SECONDS:
+            return "down"
+        return "ok"
+
+    def _edge_view(self, row, t):
+        """One edge as the panel and the admin API show it: the row,
+        plus the computed liveness. Caller holds the lock."""
+        view = dict(row)
+        beat = view.get("last_heartbeat")
+        view["heartbeat_age_seconds"] = (
+            None if beat is None else round(t - beat, 1))
+        view["alive"] = bool(
+            beat is not None and t - beat <= EDGE_STALE_SECONDS)
+        view["verdict"] = self._verdict_of(view, t)
+        return view
+
+    def admin_edges(self):
+        """The stage-8 fleet view: every edge with liveness and
+        verdict, plus the nodes' last heartbeats (from the existing
+        node heartbeat events — the same scan the dashboard does)."""
+        with self.lock:
+            t = now()
+            rows = self.db.execute(
+                "SELECT * FROM edges ORDER BY id"
+            ).fetchall()
+            last_beat = {}
+            for r in self.db.execute(
+                "SELECT ts, payload FROM events"
+                " WHERE kind = 'node_heartbeat' ORDER BY ts DESC"
+                " LIMIT 500"
+            ).fetchall():
+                name = json.loads(r["payload"]).get("node")
+                if name is not None and name not in last_beat:
+                    last_beat[name] = r["ts"]
+            nodes = [
+                {"name": name, "last_heartbeat": ts}
+                for name, ts in sorted(last_beat.items())
+            ]
+            return 200, {
+                "edges": [self._edge_view(r, t) for r in rows],
+                "nodes": nodes,
+                "stale_after_seconds": EDGE_STALE_SECONDS,
+            }
 
     def set_node_engine(self, node_id, engine):
         """The engine toggle (stage 6). One field on the node row —
@@ -1801,6 +1955,9 @@ def make_handler(core, api_tokens):
             if parts == ["admin", "live"]:
                 code, obj = core.live_view()
                 return self._send(code, obj)
+            if parts == ["admin", "edges"]:
+                code, obj = core.admin_edges()
+                return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
@@ -1971,6 +2128,15 @@ def make_handler(core, api_tokens):
                     return self._send(
                         400, {"error": "edge and connections required"})
                 code, obj = core.ingest_edge_stats(edge, conns)
+                return self._send(code, obj)
+            if path == "/edges/heartbeat":
+                edge = body.get("edge")
+                target_ok = body.get("target_ok")
+                if not isinstance(edge, str) or not edge \
+                        or not isinstance(target_ok, bool):
+                    return self._send(
+                        400, {"error": "edge and target_ok required"})
+                code, obj = core.edge_heartbeat(edge, target_ok)
                 return self._send(code, obj)
             if path == "/nodes/heartbeat":
                 name = body.get("node")

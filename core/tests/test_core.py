@@ -1841,5 +1841,155 @@ class Stage7WatchmanTest(unittest.TestCase):
         self.assertEqual(versions["node-2"], "9.9.9")
 
 
+EYE_TOKEN = TEST_TOKEN + "-eye"
+
+
+class Stage8Test(unittest.TestCase):
+    """Stage 8 — detection and rotation. Boots its own core with
+    the detection thresholds shrunk to seconds (a heartbeat goes
+    stale in 3s, the eye's block span is 0s, eye silence alarms at
+    3s) so the state machine can be driven end to end in test time.
+    The thresholds are env knobs precisely so this is possible;
+    production runs the defaults (minutes, not seconds)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN = TEST_TOKEN,
+            J4M_CORE_EYE_TOKEN = EYE_TOKEN,
+            J4M_CORE_DB=os.path.join(cls.tmp.name, "s8.db"),
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+            J4M_EDGE_STALE_SECONDS="3",
+            J4M_EYE_BLOCK_SPAN_SECONDS="0",
+            J4M_EYE_SILENCE_SECONDS="3",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None, token = TEST_TOKEN):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if token is not None:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, {}
+
+    def heartbeat(self, name, target_ok=True):
+        code, obj = self.call("POST", "/edges/heartbeat",
+                              {"edge": name, "ts": time.time(),
+                               "target_ok": target_ok})
+        self.assertEqual(code, 200, obj)
+        return obj
+
+    def edge_view(self, name):
+        code, obj = self.call("GET", "/admin/edges")
+        self.assertEqual(code, 200, obj)
+        for e in obj["edges"]:
+            if e.get("name") == name:
+                return e
+        return None
+
+    def events(self, kind=None):
+        code, obj = self.call("GET", "/events")
+        self.assertEqual(code, 200, obj)
+        ev = obj["events"]
+        if kind is not None:
+            ev = [e for e in ev if e["kind"] == kind]
+        return ev
+
+    # -- heartbeat liveness -------------------------------------------
+
+    def test_heartbeat_creates_the_edge_row_and_reads_alive(self):
+        obj = self.heartbeat("edge-hb", target_ok=True)
+        self.assertEqual(obj["verdict"], "ok")
+        view = self.edge_view("edge-hb")
+        self.assertIsNotNone(view)
+        self.assertTrue(view["alive"])
+        self.assertEqual(view["verdict"], "ok")
+        self.assertEqual(view["last_target_ok"], 1)
+        # A later pulse updates the same row, never a second one.
+        self.heartbeat("edge-hb", target_ok=False)
+        code, obj = self.call("GET", "/admin/edges")
+        named = [e for e in obj["edges"] if e.get("name") == "edge-hb"]
+        self.assertEqual(len(named), 1)
+        self.assertEqual(named[0]["last_target_ok"], 0)
+
+    def test_heartbeat_requires_a_name_and_a_boolean(self):
+        code, _ = self.call("POST", "/edges/heartbeat",
+                            {"edge": "edge-hb"})
+        self.assertEqual(code, 400)
+        code, _ = self.call("POST", "/edges/heartbeat",
+                            {"target_ok": True})
+        self.assertEqual(code, 400)
+        code, _ = self.call("POST", "/edges/heartbeat",
+                            {"edge": "edge-hb", "target_ok": True},
+                            token = None)
+        self.assertEqual(code, 401)
+
+    def test_stale_heartbeat_reads_down_not_blocked(self):
+        self.heartbeat("edge-quiet")
+        time.sleep(3.5)
+        view = self.edge_view("edge-quiet")
+        self.assertFalse(view["alive"])
+        self.assertEqual(view["verdict"], "down")
+
+    def test_admin_edges_carries_node_heartbeats(self):
+        code, _ = self.call("POST", "/nodes/heartbeat",
+                            {"node": "node-1", "engine": "singbox"})
+        self.assertEqual(code, 200)
+        code, obj = self.call("GET", "/admin/edges")
+        self.assertEqual(code, 200, obj)
+        nodes = {n["name"]: n for n in obj["nodes"]}
+        self.assertIn("node-1", nodes)
+        self.assertIsNotNone(nodes["node-1"]["last_heartbeat"])
+
+
 if __name__ == "__main__":
     unittest.main()
