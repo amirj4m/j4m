@@ -141,6 +141,40 @@ class ByteCounterTest(unittest.TestCase):
         rows = c.deltas()
         self.assertEqual((rows[0]["up"], rows[0]["down"]), (0, 7))
 
+    def test_deltas_split_by_ip(self):
+        """Bytes are counted per (door, source IP): the core sums
+        the split back up per door for its ledger, and reads the
+        split itself for the ceiling — an IP counts there only if
+        it actually moved traffic."""
+        c = self.mod.ByteCounter()
+        c.add(20000, up=100, down=40, ip="198.51.100.1")
+        c.add(20000, up=7, down=3, ip="198.51.100.2")
+        c.add(20000, up=5, down=5)  # the unattributed bucket
+        rows = c.deltas()
+        self.assertEqual(len(rows), 3)
+        by_ip = {r.get("ip"): r for r in rows}
+        self.assertEqual(
+            (by_ip["198.51.100.1"]["up"],
+             by_ip["198.51.100.1"]["down"]), (100, 40))
+        self.assertEqual(
+            (by_ip["198.51.100.2"]["up"],
+             by_ip["198.51.100.2"]["down"]), (7, 3))
+        # Unattributed rows carry no ip field at all, so an older
+        # core reads them exactly as it always did.
+        self.assertNotIn("ip", by_ip[None])
+        # The per-door total is the sum of the split — the ledger
+        # the core builds from these rows is unchanged.
+        self.assertEqual(sum(r["up"] for r in rows), 112)
+        self.assertEqual(sum(r["down"] for r in rows), 48)
+        # Commit moves each (door, ip) baseline independently.
+        c.commit()
+        self.assertEqual(c.deltas(), [])
+        c.add(20000, up=1, ip="198.51.100.1")
+        rows = c.deltas()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["ip"], "198.51.100.1")
+        self.assertEqual(rows[0]["up"], 1)
+
     def test_fresh_counter_starts_at_zero(self):
         # A restarted edge is a fresh counter: totals and baseline
         # are both zero, so its first delta is only what it relayed
@@ -403,6 +437,7 @@ class EdgeUsageReportTest(unittest.TestCase):
 
     def test_tcp_bytes_are_counted_per_door(self):
         base = self._usage_totals()
+        posts_before = len(self.core.posts)
         proc = self._start_edge()
         try:
             self._push_tcp()
@@ -410,6 +445,17 @@ class EdgeUsageReportTest(unittest.TestCase):
                 base, len(self.PAYLOAD), len(self.PAYLOAD))
             self.assertEqual(up, len(self.PAYLOAD))
             self.assertEqual(down, len(self.PAYLOAD))
+            # The rows are attributed to their source: the core's
+            # concurrency ceiling reads this per-IP split, so the
+            # push above must arrive under 127.0.0.1.
+            import json
+            attributed = any(
+                row.get("ip") == "127.0.0.1"
+                for post in self.core.posts[posts_before:]
+                if post["path"] == "/edges/stats"
+                for row in json.loads(post["body"]).get("usage", [])
+                if row["door"] == self.listen)
+            self.assertTrue(attributed)
         finally:
             self._stop(proc)
 
