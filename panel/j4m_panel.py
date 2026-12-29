@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""J4M admin panel (stage 7).
+
+A small server-rendered web UI for the operator: the stats dashboard
+(users, tree growth, per-node load, error rate), the node cost ledger
+with its EUR 50 alarm, and the revoke/reset controls.
+
+The panel owns nothing. It holds no database and no state beyond the
+operator's login session; every number it shows is read from the
+core's admin API and every action is a request to that API (the
+one-door rule from the stage-4 decision — the core is the single
+writer). If the core is down, the panel says so and shows nothing
+stale.
+
+It is an operator tool, not a public surface: in production it binds
+to the tailnet interface only, behind the panel password, and the
+core accepts its calls only with the panel's own credential
+(J4M_CORE_PANEL_TOKEN on the core side).
+
+Standard library only, like the rest of the system.
+
+Environment:
+    J4M_PANEL_CORE_URL  core base URL (default http://127.0.0.1:8787)
+    J4M_PANEL_TOKEN     this panel's credential for the core (required)
+    J4M_PANEL_PASSWORD  the operator login password (required)
+    J4M_PANEL_HOST      bind host (default 127.0.0.1; production sets
+                        the tailnet address)
+    J4M_PANEL_PORT      bind port (default 8899)
+"""
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+SESSION_COOKIE = "j4m_panel_session"
+SESSION_SECRET = secrets.token_hex(32)
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def fmt_age(ts, now_ts):
+    """A heartbeat timestamp as a human age: '12s ago', '3m ago'."""
+    if ts is None:
+        return "never"
+    delta = max(0.0, now_ts - ts)
+    if delta < 90:
+        return f"{int(delta)}s ago"
+    if delta < 5400:
+        return f"{int(delta // 60)}m ago"
+    if delta < 129600:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
+def fmt_date(ts):
+    if ts is None:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts))
+
+
+class CoreClient:
+    """The panel's only door: the core's admin API."""
+
+    def __init__(self, base_url, token):
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        req.add_header("Authorization", f"Bearer {self.token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read())
+            except (ValueError, UnicodeDecodeError):
+                return e.code, {"error": f"core returned {e.code}"}
+        except OSError as e:
+            raise CoreDown(str(e))
+
+    def stats(self):
+        return self.call("GET", "/admin/stats")
+
+    def users(self):
+        return self.call("GET", "/admin/users")
+
+    def costs(self):
+        return self.call("GET", "/admin/costs")
+
+    def add_cost(self, body):
+        return self.call("POST", "/admin/costs", body)
+
+    def revoke_user(self, user_id):
+        return self.call("POST", f"/admin/users/{user_id}/revoke")
+
+    def revoke_edge(self, edge_id):
+        return self.call("POST", f"/admin/edges/{edge_id}/revoke")
+
+
+class CoreDown(Exception):
+    pass
+
+
+CSS = """
+body { font-family: system-ui, sans-serif; margin: 2rem auto;
+       max-width: 62rem; padding: 0 1rem; color: #1a1a1a; }
+h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+nav a { margin-right: 1rem; }
+table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
+th, td { border: 1px solid #ccc; padding: .35rem .6rem;
+         text-align: left; font-size: .92rem; }
+.cards { display: flex; gap: 1rem; flex-wrap: wrap; }
+.card { border: 1px solid #ccc; border-radius: .5rem;
+        padding: .8rem 1.2rem; min-width: 9rem; }
+.card .num { font-size: 1.6rem; font-weight: 600; }
+.alarm { background: #b00020; color: #fff; padding: .8rem 1rem;
+         border-radius: .5rem; font-weight: 600; }
+.ok { background: #e6f4ea; padding: .8rem 1rem; border-radius: .5rem; }
+.err { background: #fdecea; padding: .8rem 1rem; border-radius: .5rem; }
+button { cursor: pointer; }
+.revoked { color: #b00020; font-weight: 600; }
+input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
+"""
+
+
+def page(title, body, nav=True):
+    nav_html = (
+        '<nav><a href="/">Dashboard</a><a href="/users">Users</a>'
+        '<a href="/costs">Costs</a>'
+        '<form method="post" action="/logout" style="display:inline">'
+        '<button type="submit">Log out</button></form></nav>'
+        if nav else ""
+    )
+    return (
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        f"<title>{esc(title)} — J4M panel</title><style>{CSS}</style>"
+        f"</head><body>{nav_html}<h1>{esc(title)}</h1>{body}"
+        "</body></html>"
+    )
+
+
+def login_page(error=None):
+    err = f'<p class="err">{esc(error)}</p>' if error else ""
+    body = (
+        err
+        + '<form method="post" action="/login">'
+          '<label>Password <input type="password" name="password" '
+          'required autofocus></label>'
+          '<button type="submit">Log in</button></form>'
+    )
+    return page("Log in", body, nav=False)
+
+
+def dashboard_page(stats):
+    now_ts = time.time()
+    users = stats["users"]
+    costs = stats["costs"]
+    if costs["alarm"]:
+        banner = (
+            '<p class="alarm">COST ALARM: recurring spend is '
+            f'{costs["monthly_recurring_eur"]:.2f} EUR/month — past '
+            f'the {costs["alarm_eur"]:.0f} EUR line where the '
+            'funding model gets decided.</p>'
+        )
+    else:
+        banner = (
+            '<p class="ok">Recurring spend: '
+            f'{costs["monthly_recurring_eur"]:.2f} EUR/month '
+            f'(alarm line: {costs["alarm_eur"]:.0f} EUR).</p>'
+        )
+    seg = users["by_segment"]
+    cards = "".join([
+        f'<div class="card"><div class="num">{users["total"]}</div>'
+        "users total</div>",
+        f'<div class="card"><div class="num">{users["active"]}</div>'
+        "active</div>",
+        f'<div class="card"><div class="num">{seg.get("green", 0)}'
+        "</div>green zone</div>",
+        f'<div class="card"><div class="num">{seg.get("yellow", 0)}'
+        "</div>yellow zone</div>",
+        f'<div class="card"><div class="num">'
+        f'{stats["events"]["last_24h"]}</div>events in 24h</div>',
+        f'<div class="card"><div class="num">'
+        f'{stats["events"]["errors_last_24h"]}</div>errors in 24h</div>',
+    ])
+    growth_rows = "".join(
+        f'<tr><td>{esc(g["date"])}</td><td>{g["signups"]}</td></tr>'
+        for g in users["growth_14d"]
+    ) or '<tr><td colspan="2">no signups in the last 14 days</td></tr>'
+    node_rows = ""
+    for n in stats["nodes"]:
+        node_rows += (
+            f'<tr><td>{esc(n["name"])}</td><td>{esc(n["engine"])}</td>'
+            f'<td>{esc(n["status"])}</td>'
+            f'<td>{fmt_age(n["last_heartbeat"], now_ts)}</td></tr>'
+        )
+    if not node_rows:
+        node_rows = '<tr><td colspan="4">no nodes registered</td></tr>'
+    edge_rows = ""
+    for e in stats["edges"]:
+        action = ""
+        if e["status"] == "active":
+            action = (
+                f'<form method="post" action="/edges/{e["id"]}/revoke" '
+                'onsubmit="return confirm(\'Revoke this edge?\')">'
+                '<button type="submit">Revoke</button></form>'
+            )
+        edge_rows += (
+            f'<tr><td>{esc(e["address"] or "")}</td>'
+            f'<td>{esc(e["node_id"] or "")}</td>'
+            f'<td>{esc(e["status"])}</td><td>{action}</td></tr>'
+        )
+    if not edge_rows:
+        edge_rows = '<tr><td colspan="4">no edges registered</td></tr>'
+    body = (
+        banner
+        + f'<div class="cards">{cards}</div>'
+        + "<h2>Tree growth (14 days)</h2><table>"
+          "<tr><th>Date</th><th>Signups</th></tr>"
+        + growth_rows + "</table>"
+        + "<h2>Nodes</h2><table><tr><th>Name</th><th>Engine</th>"
+          "<th>Status</th><th>Last heartbeat</th></tr>"
+        + node_rows + "</table>"
+        + "<h2>Edges</h2><table><tr><th>Address</th><th>Node</th>"
+          "<th>Status</th><th></th></tr>"
+        + edge_rows + "</table>"
+    )
+    return page("Dashboard", body)
+
+
+def users_page(users):
+    rows = ""
+    for u in users:
+        action = ""
+        if u["status"] == "active":
+            action = (
+                f'<form method="post" action="/users/{u["id"]}/revoke" '
+                'onsubmit="return confirm('
+                "'Revoke this user? Both links die immediately.')"
+                '"><button type="submit">Revoke</button></form>'
+            )
+        status = (
+            '<span class="revoked">revoked</span>'
+            if u["status"] == "revoked" else esc(u["status"])
+        )
+        rows += (
+            f'<tr><td>{u["id"]}</td><td>{esc(u["display_name"])}</td>'
+            f'<td>{esc(u["user_code"] or "")}</td>'
+            f'<td>{esc(u["segment"])}</td>'
+            f'<td>{esc(u["parent_id"] or "")}</td>'
+            f"<td>{status}</td><td>{fmt_date(u['created_at'])}</td>"
+            f"<td>{action}</td></tr>"
+        )
+    if not rows:
+        rows = '<tr><td colspan="8">no users yet</td></tr>'
+    body = (
+        "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
+        "<th>Parent</th><th>Status</th><th>Created</th><th></th></tr>"
+        + rows + "</table>"
+    )
+    return page("Users", body)
+
+
+def costs_page(costs, summary, error=None):
+    rows = ""
+    for c in costs:
+        rows += (
+            f'<tr><td>{esc(c["label"] or "")}</td>'
+            f'<td>{c["amount_eur"]:.2f}</td>'
+            f'<td>{esc(c["period"] or "")}</td>'
+            f'<td>{esc(c["renewal_date"] or "")}</td>'
+            f'<td>{esc(c["node_id"] or "")}</td></tr>'
+        )
+    if not rows:
+        rows = '<tr><td colspan="5">no costs recorded yet</td></tr>'
+    err = f'<p class="err">{esc(error)}</p>' if error else ""
+    if summary["alarm"]:
+        banner = (
+            '<p class="alarm">COST ALARM: recurring spend is '
+            f'{summary["monthly_recurring_eur"]:.2f} EUR/month — past '
+            f'the {summary["alarm_eur"]:.0f} EUR line.</p>'
+        )
+    else:
+        banner = (
+            '<p class="ok">Recurring spend: '
+            f'{summary["monthly_recurring_eur"]:.2f} EUR/month '
+            f'(alarm line: {summary["alarm_eur"]:.0f} EUR; one-off '
+            f'total: {summary["one_off_total_eur"]:.2f} EUR).</p>'
+        )
+    body = (
+        err + banner
+        + "<table><tr><th>Label</th><th>EUR</th><th>Period</th>"
+          "<th>Renewal</th><th>Node</th></tr>"
+        + rows + "</table>"
+        + "<h2>Add a cost</h2>"
+          '<form method="post" action="/costs">'
+          '<label>Label <input name="label" required></label>'
+          '<label>EUR <input name="amount_eur" type="number" '
+          'step="0.01" min="0" required></label>'
+          '<label>Period <select name="period">'
+          '<option value="monthly">monthly</option>'
+          '<option value="yearly">yearly</option>'
+          '<option value="one-off">one-off</option></select></label>'
+          '<label>Renewal <input name="renewal_date" '
+          'placeholder="2027-01-28"></label>'
+          '<label>Node ID <input name="node_id" type="number" '
+          'min="1"></label>'
+          '<button type="submit">Add</button></form>'
+    )
+    return page("Costs", body)
+
+
+def make_handler(core, password):
+    expected_cookie = hmac.new(
+        SESSION_SECRET.encode(), b"operator", hashlib.sha256
+    ).hexdigest()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):  # keep test output clean
+            pass
+
+        # -- plumbing -------------------------------------------------
+        def _send_html(self, code, text, extra=None):
+            data = text.encode()
+            self.send_response(code)
+            self.send_header("Content-Type",
+                             "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _redirect(self, location, extra=None):
+            headers = {"Location": location}
+            headers.update(extra or {})
+            self._send_html(303, "", headers)
+
+        def _authed(self):
+            cookies = self.headers.get("Cookie") or ""
+            for part in cookies.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == SESSION_COOKIE:
+                    return hmac.compare_digest(value, expected_cookie)
+            return False
+
+        def _form(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode() if length else ""
+            return {k: v[0] for k, v in parse_qs(raw).items()}
+
+        def _core_or_down(self, fn):
+            try:
+                return fn()
+            except CoreDown:
+                self._send_html(
+                    502, page("Core unreachable",
+                              '<p class="err">The core API did not '
+                              "answer. The panel shows nothing "
+                              "rather than something stale.</p>",
+                              nav=False))
+                return None
+
+        # -- routes ---------------------------------------------------
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/login":
+                return self._send_html(200, login_page())
+            if not self._authed():
+                return self._redirect("/login")
+            if path == "/":
+                result = self._core_or_down(core.stats)
+                if result is None:
+                    return
+                code, stats = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the stats read.</p>"))
+                return self._send_html(200, dashboard_page(stats))
+            if path == "/users":
+                result = self._core_or_down(core.users)
+                if result is None:
+                    return
+                code, obj = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the user list.</p>"))
+                return self._send_html(200, users_page(obj["users"]))
+            if path == "/costs":
+                result = self._core_or_down(core.costs)
+                if result is None:
+                    return
+                code, obj = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the cost ledger.</p>"))
+                return self._send_html(
+                    200, costs_page(obj["costs"], obj["summary"]))
+            return self._send_html(404, page("Not found", ""))
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            parts = [p for p in path.split("/") if p]
+            if path == "/login":
+                form = self._form()
+                if hmac.compare_digest(
+                        form.get("password", ""), password):
+                    return self._redirect("/", {
+                        "Set-Cookie":
+                            f"{SESSION_COOKIE}={expected_cookie}; "
+                            "HttpOnly; SameSite=Lax; Path=/"})
+                return self._send_html(
+                    403, login_page("Wrong password."))
+            if not self._authed():
+                return self._redirect("/login")
+            if path == "/logout":
+                return self._redirect("/login", {
+                    "Set-Cookie":
+                        f"{SESSION_COOKIE}=; HttpOnly; Path=/; "
+                        "Max-Age=0"})
+            if path == "/costs":
+                form = self._form()
+                body = {"label": form.get("label", ""),
+                        "period": form.get("period", "monthly"),
+                        "renewal_date":
+                            form.get("renewal_date") or None}
+                try:
+                    body["amount_eur"] = float(
+                        form.get("amount_eur", ""))
+                except ValueError:
+                    body["amount_eur"] = -1  # core rejects, we relay
+                if form.get("node_id"):
+                    try:
+                        body["node_id"] = int(form["node_id"])
+                    except ValueError:
+                        body["node_id"] = None
+                result = self._core_or_down(
+                    lambda: core.add_cost(body))
+                if result is None:
+                    return
+                code, obj = result
+                if code == 201:
+                    return self._redirect("/costs")
+                result = self._core_or_down(core.costs)
+                if result is None:
+                    return
+                _, current = result
+                return self._send_html(
+                    400, costs_page(current["costs"],
+                                    current["summary"],
+                                    error=obj.get(
+                                        "error", "rejected")))
+            if (len(parts) == 3 and parts[0] == "users"
+                    and parts[1].isdigit() and parts[2] == "revoke"):
+                result = self._core_or_down(
+                    lambda: core.revoke_user(int(parts[1])))
+                if result is None:
+                    return
+                return self._redirect("/users")
+            if (len(parts) == 3 and parts[0] == "edges"
+                    and parts[1].isdigit() and parts[2] == "revoke"):
+                result = self._core_or_down(
+                    lambda: core.revoke_edge(int(parts[1])))
+                if result is None:
+                    return
+                return self._redirect("/")
+            return self._send_html(404, page("Not found", ""))
+
+    return Handler
+
+
+def main():
+    token = os.environ.get("J4M_PANEL_TOKEN")
+    if not token:
+        raise SystemExit("J4M_PANEL_TOKEN is not set; refusing to start")
+    password = os.environ.get("J4M_PANEL_PASSWORD")
+    if not password:
+        raise SystemExit(
+            "J4M_PANEL_PASSWORD is not set; refusing to start")
+    core = CoreClient(
+        os.environ.get("J4M_PANEL_CORE_URL", "http://127.0.0.1:8787"),
+        token)
+    host = os.environ.get("J4M_PANEL_HOST", "127.0.0.1")
+    port = int(os.environ.get("J4M_PANEL_PORT", "8899"))
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(core, password))
+    print(f"J4M panel listening on {host}:{port}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
