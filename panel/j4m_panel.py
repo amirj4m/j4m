@@ -157,45 +157,289 @@ class CoreDown(Exception):
 
 
 CSS = """
-body { font-family: system-ui, sans-serif; margin: 2rem auto;
-       max-width: 62rem; padding: 0 1rem; color: #1a1a1a; }
-h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
-nav a { margin-right: 1rem; }
-table { border-collapse: collapse; width: 100%; margin: .5rem 0 1rem; }
-th, td { border: 1px solid #ccc; padding: .35rem .6rem;
-         text-align: left; font-size: .92rem; }
-.cards { display: flex; gap: 1rem; flex-wrap: wrap; }
-.card { border: 1px solid #ccc; border-radius: .5rem;
-        padding: .8rem 1.2rem; min-width: 9rem; }
-.card .num { font-size: 1.6rem; font-weight: 600; }
-.alarm { background: #b00020; color: #fff; padding: .8rem 1rem;
-         border-radius: .5rem; font-weight: 600; }
-.ok { background: #e6f4ea; padding: .8rem 1rem; border-radius: .5rem; }
-.err { background: #fdecea; padding: .8rem 1rem; border-radius: .5rem; }
-button { cursor: pointer; }
-.revoked { color: #b00020; font-weight: 600; }
-.flagged { color: #b26a00; font-weight: 600; }
-.idle { color: #555; background: #e8e8e8; border-radius: .3rem;
-        padding: 0 .4rem; font-weight: 600; }
-input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
+/* j4m-modern-ui-v1 — Linear/Stripe-class SaaS shell, all inline. */
+:root {
+  --bg: #f6f7f9; --surface: #ffffff; --border: #e4e7ec;
+  --border-strong: #d0d5dd; --text: #101828; --muted: #667085;
+  --faint: #98a2b3; --accent: #4f46e5; --accent-hover: #4338ca;
+  --accent-soft: #eef2ff; --sidebar: #0b1220; --sidebar-2: #111a2e;
+  --sidebar-text: #cbd5e1; --sidebar-muted: #7d8aa5;
+  --green-bg: #ecfdf3; --green-text: #027a48; --green-border: #a6f4c5;
+  --amber-bg: #fffaeb; --amber-text: #b54708; --amber-border: #fedf89;
+  --red-bg: #fef3f2; --red-text: #b42318; --red-border: #fecdca;
+  --red-solid: #d92d20; --radius: 12px;
+  --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.1);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+  background: var(--bg); color: var(--text); font-size: 14px;
+  line-height: 1.5; -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* ---- app shell ---- */
+.app { display: flex; min-height: 100vh; }
+.sidebar {
+  width: 232px; flex: 0 0 232px; background: var(--sidebar);
+  color: var(--sidebar-text); display: flex; flex-direction: column;
+  padding: 20px 12px 16px; position: sticky; top: 0; height: 100vh;
+}
+.brand { display: flex; align-items: center; gap: 10px;
+  padding: 2px 10px 18px; }
+.logo {
+  background: var(--accent); color: #fff; font-weight: 700;
+  font-size: 15px; letter-spacing: .04em; border-radius: 8px;
+  padding: 5px 9px;
+}
+.brand-sub { color: var(--sidebar-muted); font-size: 12px;
+  font-weight: 500; letter-spacing: .02em; }
+.sidenav { display: flex; flex-direction: column; gap: 2px;
+  flex: 1; }
+.sidenav a {
+  color: var(--sidebar-text); padding: 8px 10px; border-radius: 8px;
+  font-size: 13.5px; font-weight: 500; display: block;
+}
+.sidenav a:hover { background: var(--sidebar-2);
+  text-decoration: none; color: #fff; }
+.sidenav a.active { background: var(--sidebar-2); color: #fff;
+  box-shadow: inset 2px 0 0 var(--accent); }
+.sidebar-foot { border-top: 1px solid var(--sidebar-2);
+  padding-top: 12px; }
+.sidebar-foot form { margin: 0; }
+.btn-logout {
+  width: 100%; text-align: left; background: transparent;
+  border: 0; color: var(--sidebar-text); font: inherit;
+  font-size: 13.5px; font-weight: 500; padding: 8px 10px;
+  border-radius: 8px; cursor: pointer;
+}
+.btn-logout:hover { background: var(--sidebar-2); color: #fff; }
+.main { flex: 1; min-width: 0; }
+.topbar {
+  padding: 22px 32px 0; max-width: 1180px; margin: 0 auto;
+}
+.topbar h1 { font-size: 22px; font-weight: 650; margin: 0;
+  letter-spacing: -.01em; }
+.content { padding: 18px 32px 40px; max-width: 1180px;
+  margin: 0 auto; }
+h2 { font-size: 15px; font-weight: 650; margin: 26px 0 10px;
+  letter-spacing: -.005em; }
+.content > h2:first-child, .table-card h2 { margin-top: 4px; }
+p { margin: 8px 0; }
+.muted { color: var(--muted); }
+
+/* ---- cards & tables ---- */
+.table-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 16px 18px 6px; margin: 14px 0 22px; overflow-x: auto;
+}
+.table-card table { margin: 0 0 10px; box-shadow: none;
+  border: 0; border-radius: 0; }
+table {
+  border-collapse: separate; border-spacing: 0; width: 100%;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  margin: 10px 0 22px; overflow: hidden;
+}
+th, td { padding: 9px 14px; text-align: left; font-size: 13.5px;
+  border-bottom: 1px solid var(--border); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th {
+  font-size: 11.5px; font-weight: 650; text-transform: uppercase;
+  letter-spacing: .05em; color: var(--muted); background: #f9fafb;
+  border-bottom: 1px solid var(--border);
+}
+tbody tr:hover td, table tr:hover td { background: #f9fafb; }
+th:hover, tr:hover th { background: #f9fafb; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td .sub { color: var(--muted); font-size: 12.5px; }
+
+/* ---- stat cards ---- */
+.cards { display: grid; gap: 14px; margin: 16px 0 6px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px 18px;
+  box-shadow: var(--shadow); color: var(--muted);
+  font-size: 13px; font-weight: 500;
+}
+.card .num { font-size: 28px; font-weight: 700; color: var(--text);
+  line-height: 1.15; letter-spacing: -.02em;
+  font-variant-numeric: tabular-nums; }
+
+/* ---- alerts ---- */
+.alarm, .ok, .err {
+  border-radius: var(--radius); padding: 12px 16px; margin: 12px 0;
+  font-size: 13.5px; border: 1px solid transparent;
+}
+.alarm { background: var(--red-solid); color: #fff; font-weight: 600;
+  border-color: var(--red-solid); }
+.ok { background: var(--green-bg); color: var(--green-text);
+  border-color: var(--green-border); font-weight: 550; }
+.err { background: var(--red-bg); color: var(--red-text);
+  border-color: var(--red-border); font-weight: 550; }
+.stat-line {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 12px 16px; font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- pills, chips, badges ---- */
+.pill {
+  display: inline-block; padding: 1px 9px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; border: 1px solid transparent;
+  white-space: nowrap;
+}
+.pill-ok { background: var(--green-bg); color: var(--green-text);
+  border-color: var(--green-border); }
+.pill-suspect { background: var(--amber-bg); color: var(--amber-text);
+  border-color: var(--amber-border); }
+.pill-blocked, .pill-down { background: var(--red-bg);
+  color: var(--red-text); border-color: var(--red-border); }
+.pill-unknown { background: #f2f4f7; color: var(--muted);
+  border-color: var(--border); }
+.chip {
+  display: inline-block; padding: 1px 8px; border-radius: 6px;
+  font-size: 12px; font-weight: 600; background: #f2f4f7;
+  color: #344054; border: 1px solid var(--border); white-space: nowrap;
+}
+.chip-active { background: var(--green-bg); color: var(--green-text);
+  border-color: var(--green-border); }
+.chip-standby { background: var(--accent-soft); color: var(--accent);
+  border-color: #d9d6fe; }
+.chip-green { background: var(--green-bg); color: var(--green-text);
+  border-color: var(--green-border); }
+.chip-yellow { background: var(--amber-bg); color: var(--amber-text);
+  border-color: var(--amber-border); }
+.revoked { color: var(--red-text); font-weight: 650; }
+.flagged { color: var(--amber-text); font-weight: 650; }
+.idle { color: #475467; background: #eaecf0; border-radius: 999px;
+        padding: 1px 8px; font-weight: 600; font-size: 12px;
+        display: inline-block; }
+
+/* ---- buttons & forms ---- */
+button, .btn {
+  font: inherit; font-size: 13px; font-weight: 550; cursor: pointer;
+  background: var(--surface); color: #344054;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  padding: 6px 12px; box-shadow: 0 1px 2px rgba(16,24,40,.05);
+}
+button:hover, .btn:hover { background: #f9fafb; }
+.btn-primary { background: var(--accent); border-color: var(--accent);
+  color: #fff; }
+.btn-primary:hover { background: var(--accent-hover); }
+.btn-danger { color: var(--red-text); border-color: var(--red-border);
+  background: var(--surface); }
+.btn-danger:hover { background: var(--red-bg); }
+.btn-wide { width: 100%; padding: 9px 12px; font-size: 14px; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.actions form { display: inline-flex; gap: 6px; margin: 0; }
+input, select {
+  font: inherit; font-size: 13.5px; color: var(--text);
+  padding: 7px 10px; margin: 0 8px 0 0;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface); box-shadow: 0 1px 2px rgba(16,24,40,.05);
+}
+input:focus, select:focus { outline: 2px solid var(--accent-soft);
+  border-color: var(--accent); }
+label { font-size: 13px; font-weight: 550; color: #344054; }
+.form-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 16px 18px; display: flex; flex-wrap: wrap; gap: 10px 14px;
+  align-items: end; margin-bottom: 22px;
+}
+.form-card label { display: flex; flex-direction: column; gap: 5px; }
+.form-card input, .form-card select { margin: 0; }
+
+/* ---- login ---- */
+.auth-wrap {
+  min-height: 100vh; display: flex; align-items: center;
+  justify-content: center; padding: 24px;
+  background: radial-gradient(1100px 500px at 50% -10%, #e0e7ff 0,
+    var(--bg) 55%);
+}
+.auth-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; box-shadow: 0 12px 32px rgba(16,24,40,.12);
+  padding: 32px 30px 26px; width: 100%; max-width: 360px;
+}
+.auth-card .brand { padding: 0 0 6px; }
+.auth-card .brand-sub { color: var(--muted); }
+.auth-card h1 { font-size: 20px; font-weight: 650; margin: 8px 0 16px; }
+.auth-card form { display: flex; flex-direction: column; gap: 14px; }
+.auth-card label { display: flex; flex-direction: column; gap: 6px; }
+.auth-card input { margin: 0; padding: 9px 12px; font-size: 14px; }
+
+/* ---- responsive ---- */
+@media (max-width: 860px) {
+  .app { flex-direction: column; }
+  .sidebar { width: 100%; flex: none; height: auto; position: static;
+    flex-direction: row; align-items: center; flex-wrap: wrap;
+    padding: 10px 14px; gap: 6px 14px; }
+  .brand { padding: 0; }
+  .sidenav { flex-direction: row; flex-wrap: wrap; flex: 1; }
+  .sidenav a { padding: 6px 9px; }
+  .sidebar-foot { border-top: 0; padding-top: 0; }
+  .topbar { padding: 18px 18px 0; }
+  .content { padding: 14px 18px 32px; }
+}
 """
+
+NAV_ITEMS = (
+    ("/", "Dashboard"), ("/users", "Users"),
+    ("/flagged", "Flagged"), ("/edges", "Edges"),
+    ("/costs", "Costs"), ("/updates", "Updates"),
+)
+TITLE_TO_PATH = {
+    "Dashboard": "/", "Users": "/users", "Flagged": "/flagged",
+    "Edges": "/edges", "Costs": "/costs",
+    "Engine updates": "/updates",
+}
 
 
 def page(title, body, nav=True):
-    nav_html = (
-        '<nav><a href="/">Dashboard</a><a href="/users">Users</a>'
-        '<a href="/flagged">Flagged</a>'
-        '<a href="/edges">Edges</a>'
-        '<a href="/costs">Costs</a><a href="/updates">Updates</a>'
-        '<form method="post" action="/logout" style="display:inline">'
-        '<button type="submit">Log out</button></form></nav>'
-        if nav else ""
+    head = (
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        '<meta name="viewport" content="width=device-width, '
+        f'initial-scale=1"><title>{esc(title)} — J4M panel</title>'
+        f"<style>{CSS}</style></head><body>"
+    )
+    if not nav:
+        return (
+            head
+            + '<div class="auth-wrap"><div class="auth-card">'
+              '<div class="brand"><span class="logo">J4M</span>'
+              '<span class="brand-sub">Admin Panel</span></div>'
+            + f"<h1>{esc(title)}</h1>{body}</div></div>"
+              "</body></html>"
+        )
+    active = TITLE_TO_PATH.get(title)
+    links = "".join(
+        f'<a href="{href}"'
+        + (' class="active"' if href == active else "")
+        + f">{label}</a>"
+        for href, label in NAV_ITEMS
     )
     return (
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-        f"<title>{esc(title)} — J4M panel</title><style>{CSS}</style>"
-        f"</head><body>{nav_html}<h1>{esc(title)}</h1>{body}"
-        "</body></html>"
+        head
+        + '<div class="app"><aside class="sidebar">'
+          '<div class="brand"><span class="logo">J4M</span>'
+          '<span class="brand-sub">Admin Panel</span></div>'
+        + f'<nav class="sidenav">{links}</nav>'
+          '<div class="sidebar-foot">'
+          '<form method="post" action="/logout">'
+          '<button type="submit" class="btn-logout">Log out</button>'
+          "</form></div></aside>"
+        + '<div class="main"><header class="topbar">'
+        + f"<h1>{esc(title)}</h1></header>"
+        + f'<div class="content">{body}</div></div></div>'
+          "</body></html>"
     )
 
 
@@ -206,7 +450,8 @@ def login_page(error=None):
         + '<form method="post" action="/login">'
           '<label>Password <input type="password" name="password" '
           'required autofocus></label>'
-          '<button type="submit">Log in</button></form>'
+          '<button type="submit" class="btn-primary btn-wide">'
+          'Log in</button></form>'
     )
     return page("Log in", body, nav=False)
 
@@ -221,28 +466,46 @@ def live_section(live):
                 if info["over_ceiling"] else "")
         rows += (
             f'<tr><td>{esc(code)}</td>'
-            f'<td>{info["distinct_ips"]}{flag}</td>'
+            f'<td class="num">{info["distinct_ips"]}{flag}</td>'
             f'<td>{esc(", ".join(info["ips"]))}</td></tr>'
         )
     if not rows:
         rows = ('<tr><td colspan="3">no attributed connections in '
                 "the window</td></tr>")
     return (
+        '<div class="table-card">'
         f"<h2>Live source IPs (last "
         f'{int(live["window_seconds"] // 60)} min, ceiling '
         f'{live["ceiling"]})</h2>'
-        "<table><tr><th>User</th><th>Distinct IPs</th>"
+        "<table><tr><th>User</th><th class=\"num\">Distinct IPs</th>"
         "<th>Addresses</th></tr>"
-        + rows + "</table>"
+        + rows + "</table></div>"
     )
 
 
 def verdict_html(verdict):
     """A verdict as the operator should feel it: ok is calm,
     suspect is a raised eyebrow, blocked and down are red."""
-    cls = {"ok": "ok", "suspect": "alarm", "blocked": "err",
-           "down": "err"}.get(verdict, "")
-    return f'<span class="{cls}">{esc(verdict or "unknown")}</span>'
+    cls = {"ok": "pill-ok", "suspect": "pill-suspect",
+           "blocked": "pill-blocked", "down": "pill-down"}.get(
+               verdict, "pill-unknown")
+    return (f'<span class="pill {cls}">'
+            f'{esc(verdict or "unknown")}</span>')
+
+
+def role_chip(role):
+    """An edge role as a chip: active is green, standby is indigo,
+    anything else is neutral grey. Text is unchanged."""
+    cls = {"active": "chip-active", "standby": "chip-standby"}.get(
+        role, "")
+    return f'<span class="chip {cls}">{esc(role)}</span>'
+
+
+def seg_chip(segment):
+    """A zone as a chip: green zone green, yellow zone amber."""
+    cls = {"green": "chip-green", "yellow": "chip-yellow"}.get(
+        segment, "")
+    return f'<span class="chip {cls}">{esc(segment)}</span>'
 
 
 def fleet_section(fleet):
@@ -257,7 +520,8 @@ def fleet_section(fleet):
         rows += (
             f'<tr><td>{esc(e.get("name") or e.get("address") or "")}'
             f'</td><td>{esc(e.get("host") or "")}</td>'
-            f'<td>{esc(seg)}</td><td>{esc(role)}</td>'
+            f'<td>{seg_chip(seg) if seg != "—" else "—"}</td>'
+            f'<td>{role_chip(role) if role != "—" else "—"}</td>'
             f'<td>{fmt_age(e.get("last_heartbeat"), now_ts)}</td>'
             f'<td>{verdict_html(e.get("verdict"))}</td></tr>'
         )
@@ -282,12 +546,14 @@ def fleet_section(fleet):
         events = ('<tr><td colspan="3">no detection or rotation '
                   "events yet</td></tr>")
     return (
-        "<h2>Edge fleet</h2><table><tr><th>Edge</th><th>Host</th>"
+        '<div class="table-card"><h2>Edge fleet</h2>'
+        "<table><tr><th>Edge</th><th>Host</th>"
         "<th>Segment</th><th>Role</th><th>Last heartbeat</th>"
-        "<th>Verdict</th></tr>" + rows + "</table>"
+        "<th>Verdict</th></tr>" + rows + "</table></div>"
+        '<div class="table-card">'
         "<h2>Detection &amp; rotation events</h2><table>"
         "<tr><th>When</th><th>Event</th><th>Detail</th></tr>"
-        + events + "</table>"
+        + events + "</table></div>"
     )
 
 
@@ -316,8 +582,8 @@ def edges_page(fleet, nodes):
         rows += (
             f'<tr><td>{esc(e.get("name") or "")}</td>'
             f'<td>{esc(e.get("host") or e.get("address") or "")}</td>'
-            f'<td>{esc(e.get("segment") or "—")}</td>'
-            f'<td>{esc(e.get("role") or "—")}</td>'
+            f'<td>{seg_chip(e["segment"]) if e.get("segment") else "—"}</td>'
+            f'<td>{role_chip(e["role"]) if e.get("role") else "—"}</td>'
             f'<td>{esc(e.get("status") or "")}</td>'
             f'<td>{fmt_age(e.get("last_heartbeat"), now_ts)}'
             f' (target {target})</td>'
@@ -342,14 +608,16 @@ def edges_page(fleet, nodes):
     if not node_rows:
         node_rows = '<tr><td colspan="5">no nodes registered</td></tr>'
     body = (
-        f"<p>Segment assignments: {assign_line}</p>"
+        f'<p class="muted">Segment assignments: {assign_line}</p>'
+        '<div class="table-card">'
         "<table><tr><th>Edge</th><th>Host</th><th>Segment</th>"
         "<th>Role</th><th>Status</th><th>Heartbeat</th>"
         "<th>Eye (Iran)</th><th>Verdict</th></tr>"
-        + rows + "</table>"
-        "<h2>Nodes</h2><table><tr><th>Name</th><th>Engine</th>"
+        + rows + "</table></div>"
+        '<div class="table-card"><h2>Nodes</h2>'
+        "<table><tr><th>Name</th><th>Engine</th>"
         "<th>Status</th><th>Draining</th><th>Last heartbeat</th>"
-        "</tr>" + node_rows + "</table>"
+        "</tr>" + node_rows + "</table></div>"
     )
     return page("Edges", body)
 
@@ -373,7 +641,7 @@ def dashboard_page(stats, live=None, fleet=None):
         )
     usage = stats.get("usage") or {}
     data_line = (
-        "<p>Data served today: "
+        '<p class="stat-line">Data served today: '
         f"↓ {fmt_bytes(usage.get('today_down', 0))} · "
         f"↑ {fmt_bytes(usage.get('today_up', 0))}</p>"
     )
@@ -393,7 +661,8 @@ def dashboard_page(stats, live=None, fleet=None):
         f'{stats["events"]["errors_last_24h"]}</div>errors in 24h</div>',
     ])
     growth_rows = "".join(
-        f'<tr><td>{esc(g["date"])}</td><td>{g["signups"]}</td></tr>'
+        f'<tr><td>{esc(g["date"])}</td>'
+        f'<td class="num">{g["signups"]}</td></tr>'
         for g in users["growth_14d"]
     ) or '<tr><td colspan="2">no signups in the last 14 days</td></tr>'
     node_rows = ""
@@ -412,7 +681,8 @@ def dashboard_page(stats, live=None, fleet=None):
             action = (
                 f'<form method="post" action="/edges/{e["id"]}/revoke" '
                 'onsubmit="return confirm(\'Revoke this edge?\')">'
-                '<button type="submit">Revoke</button></form>'
+                '<button type="submit" class="btn-danger">Revoke</button>'
+                '</form>'
             )
         edge_rows += (
             f'<tr><td>{esc(e["address"] or "")}</td>'
@@ -424,18 +694,21 @@ def dashboard_page(stats, live=None, fleet=None):
     body = (
         banner
         + data_line
+        + f'<div class="cards">{cards}</div>'
         + (live_section(live) if live else "")
         + (fleet_section(fleet) if fleet else "")
-        + f'<div class="cards">{cards}</div>'
-        + "<h2>Tree growth (14 days)</h2><table>"
-          "<tr><th>Date</th><th>Signups</th></tr>"
-        + growth_rows + "</table>"
-        + "<h2>Nodes</h2><table><tr><th>Name</th><th>Engine</th>"
+        + '<div class="table-card">'
+          "<h2>Tree growth (14 days)</h2><table>"
+          "<tr><th>Date</th><th class=\"num\">Signups</th></tr>"
+        + growth_rows + "</table></div>"
+        + '<div class="table-card"><h2>Nodes</h2>'
+          "<table><tr><th>Name</th><th>Engine</th>"
           "<th>Status</th><th>Last heartbeat</th></tr>"
-        + node_rows + "</table>"
-        + "<h2>Edges</h2><table><tr><th>Address</th><th>Node</th>"
+        + node_rows + "</table></div>"
+        + '<div class="table-card"><h2>Edges</h2>'
+          "<table><tr><th>Address</th><th>Node</th>"
           "<th>Status</th><th></th></tr>"
-        + edge_rows + "</table>"
+        + edge_rows + "</table></div>"
     )
     return page("Dashboard", body)
 
@@ -445,7 +718,8 @@ def _revoke_form(user_id, label="Revoke"):
         f'<form method="post" action="/users/{user_id}/revoke" '
         'onsubmit="return confirm('
         "'Revoke this user? Both links die immediately.')"
-        f'"><button type="submit">{label}</button></form>'
+        f'"><button type="submit" class="btn-danger">{label}</button>'
+        '</form>'
     )
 
 
@@ -482,7 +756,8 @@ def users_page(users, error=None):
         if u.get("flagged"):
             status += (
                 ' <span class="flagged">⚑ FLAGGED</span>'
-                f'<br>{esc(u.get("flag_reason") or "")}'
+                '<br><span class="sub">'
+                f'{esc(u.get("flag_reason") or "")}</span>'
             )
         if (u.get("usage") or {}).get("idle"):
             # The no-usage badge: a grey housekeeping marker for
@@ -498,28 +773,32 @@ def users_page(users, error=None):
             f" · ↑ {fmt_bytes(ub.get('total_up', 0))}"
         )
         rows += (
-            f'<tr><td>{u["id"]}</td><td>{esc(u["display_name"])}</td>'
+            f'<tr><td class="num">{u["id"]}</td>'
+            f'<td>{esc(u["display_name"])}</td>'
             f'<td>{esc(u["user_code"] or "")}</td>'
-            f'<td>{esc(u["segment"])}</td>'
+            f'<td>{seg_chip(u["segment"])}</td>'
             f'<td>{esc(u["parent_id"] or "")}</td>'
             f"<td>{status}</td><td>{usage_cell}</td>"
             f"<td>{fmt_date(u['created_at'])}</td>"
-            f"<td>{''.join(actions)}</td></tr>"
+            f'<td><div class="actions">{"".join(actions)}</div></td>'
+            "</tr>"
         )
     if not rows:
         rows = '<tr><td colspan="9">no users yet</td></tr>'
     err = f'<p class="err">{esc(error)}</p>' if error else ""
     idle_line = (
-        f"<p>{idle_count} idle (بدون مصرف) — registered over a day "
-        "ago and never used.</p>"
+        f'<p class="muted">{idle_count} idle (بدون مصرف) — registered '
+        "over a day ago and never used.</p>"
     )
     body = (
         err
         + idle_line
-        + "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
+        + '<div class="table-card">'
+        "<table><tr><th class=\"num\">ID</th><th>Name</th><th>Code</th>"
+        "<th>Zone</th>"
         "<th>Parent</th><th>Status</th><th>Usage</th><th>Created</th>"
         "<th></th></tr>"
-        + rows + "</table>"
+        + rows + "</table></div>"
     )
     return page("Users", body)
 
@@ -545,28 +824,31 @@ def flagged_page(users):
         rows += (
             f'<tr><td>{esc(u["display_name"])}</td>'
             f'<td>{esc(u["user_code"] or "")}</td>'
-            f'<td>{esc(u["segment"])}</td>'
+            f'<td>{seg_chip(u["segment"])}</td>'
             f'<td>{esc(u.get("flag_reason") or "")}</td>'
             f'<td>{fmt_date(u.get("flagged_at"))}</td>'
-            f'<td>{sig.get("children", 0)}</td>'
-            f'<td>{sig.get("resets", 0)}</td>'
-            f'<td>{sig.get("strikes", 0)}</td>'
+            f'<td class="num">{sig.get("children", 0)}</td>'
+            f'<td class="num">{sig.get("resets", 0)}</td>'
+            f'<td class="num">{sig.get("strikes", 0)}</td>'
             f'<td>{last_txt}</td>'
-            f"<td>{actions}</td></tr>"
+            f'<td><div class="actions">{actions}</div></td></tr>'
         )
     if not rows:
         rows = ('<tr><td colspan="10">nobody is flagged — '
                 "the watch list is empty</td></tr>")
     body = (
-        "<p>A flag is a watch marker only: a flagged user's access "
-        "is untouched. Unflag ends the watch; Revoke is the kill "
-        "switch. There is no delete — the tree and the evidence "
-        "stay.</p>"
+        '<p class="muted">A flag is a watch marker only: a flagged '
+        "user's access is untouched. Unflag ends the watch; Revoke "
+        "is the kill switch. There is no delete — the tree and the "
+        "evidence stay.</p>"
+        '<div class="table-card">'
         "<table><tr><th>Name</th><th>Code</th><th>Zone</th>"
-        "<th>Reason</th><th>Flagged at</th><th>Children</th>"
-        "<th>Resets</th><th>Strikes</th><th>Last activity</th>"
+        "<th>Reason</th><th>Flagged at</th>"
+        "<th class=\"num\">Children</th>"
+        "<th class=\"num\">Resets</th><th class=\"num\">Strikes</th>"
+        "<th>Last activity</th>"
         "<th></th></tr>"
-        + rows + "</table>"
+        + rows + "</table></div>"
     )
     return page("Flagged", body)
 
@@ -576,7 +858,7 @@ def costs_page(costs, summary, error=None):
     for c in costs:
         rows += (
             f'<tr><td>{esc(c["label"] or "")}</td>'
-            f'<td>{c["amount_eur"]:.2f}</td>'
+            f'<td class="num">{c["amount_eur"]:.2f}</td>'
             f'<td>{esc(c["period"] or "")}</td>'
             f'<td>{esc(c["renewal_date"] or "")}</td>'
             f'<td>{esc(c["node_id"] or "")}</td></tr>'
@@ -599,11 +881,13 @@ def costs_page(costs, summary, error=None):
         )
     body = (
         err + banner
-        + "<table><tr><th>Label</th><th>EUR</th><th>Period</th>"
+        + '<div class="table-card">'
+          "<table><tr><th>Label</th><th class=\"num\">EUR</th>"
+          "<th>Period</th>"
           "<th>Renewal</th><th>Node</th></tr>"
-        + rows + "</table>"
+        + rows + "</table></div>"
         + "<h2>Add a cost</h2>"
-          '<form method="post" action="/costs">'
+          '<form method="post" action="/costs" class="form-card">'
           '<label>Label <input name="label" required></label>'
           '<label>EUR <input name="amount_eur" type="number" '
           'step="0.01" min="0" required></label>'
@@ -615,7 +899,8 @@ def costs_page(costs, summary, error=None):
           'placeholder="2027-01-28"></label>'
           '<label>Node ID <input name="node_id" type="number" '
           'min="1"></label>'
-          '<button type="submit">Add</button></form>'
+          '<button type="submit" class="btn-primary">Add</button>'
+          '</form>'
     )
     return page("Costs", body)
 
@@ -628,12 +913,13 @@ def updates_page(updates):
             for n in info["running"]
         ) or "no node is running it"
         if info["error"]:
-            status = ('<span class="revoked">check failed: '
+            status = ('<span class="pill pill-blocked">check failed: '
                       f'{esc(info["error"])}</span>')
         elif info["latest"] is None:
             status = "not checked yet"
         elif info["update_available"]:
-            status = ('<span class="revoked">update available</span>')
+            status = ('<span class="pill pill-suspect">'
+                      'update available</span>')
         else:
             status = "up to date"
         latest = (
@@ -648,14 +934,16 @@ def updates_page(updates):
             "</tr>"
         )
     body = (
+        '<div class="table-card">'
         "<table><tr><th>Engine</th><th>Running</th><th>Latest</th>"
         "<th>Status</th><th>Checked</th></tr>"
-        + rows + "</table>"
+        + rows + "</table></div>"
         + '<form method="post" action="/updates/check">'
-          '<button type="submit">Check now</button></form>'
-          "<p>The watchman only watches. Whether an update is worth "
-          "switching for is a human decision; nothing here upgrades "
-          "anything by itself.</p>"
+          '<button type="submit" class="btn-primary">Check now</button>'
+          '</form>'
+          '<p class="muted">The watchman only watches. Whether an '
+          "update is worth switching for is a human decision; nothing "
+          "here upgrades anything by itself.</p>"
     )
     return page("Engine updates", body)
 
