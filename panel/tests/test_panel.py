@@ -12,6 +12,7 @@ import http.cookiejar
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -325,6 +326,49 @@ class PanelTest(unittest.TestCase):
         # The flagged page sits behind the login like every other.
         code, body = self.get(self.browser(), "/flagged")
         self.assertIn("Log in", body)
+
+    def test_idle_badge_on_users_page_not_on_flagged(self):
+        # One account aged past a day without ever connecting, and
+        # one fresh account. The aged one wears the grey no-usage
+        # badge on the users page (and is counted in the header);
+        # the fresh one does not; neither belongs on /flagged —
+        # idle is housekeeping, not suspicion.
+        code, aged = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Idle User"})
+        self.assertEqual(code, 201, aged)
+        aged_id = aged["user"]["id"]
+        code, fresh = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Fresh User"})
+        self.assertEqual(code, 201, fresh)
+        db = sqlite3.connect(
+            os.path.join(self.tmp.name, "test-core.db"), timeout=10)
+        try:
+            db.execute(
+                "UPDATE users SET created_at = ? WHERE id = ?",
+                (time.time() - 25 * 3600, aged_id),
+            )
+            db.commit()
+        finally:
+            db.close()
+        # The core agrees on the computed marker.
+        code, obj = self.core_call("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        by_id = {u["id"]: u for u in obj["users"]}
+        self.assertTrue(by_id[aged_id]["usage"]["idle"])
+        self.assertFalse(by_id[fresh["user"]["id"]]["usage"]["idle"])
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/users")
+        self.assertEqual(code, 200)
+        self.assertIn("Idle User", body)
+        self.assertIn("Fresh User", body)
+        badge = '<span class="idle">بدون مصرف</span>'
+        self.assertEqual(body.count(badge), 1)
+        self.assertIn("1 idle (بدون مصرف)", body)
+        # Idle is not suspicion: the flagged page stays clean.
+        code, body = self.get(opener, "/flagged")
+        self.assertEqual(code, 200)
+        self.assertNotIn("Idle User", body)
 
 
 if __name__ == "__main__":

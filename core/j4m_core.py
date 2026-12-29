@@ -171,7 +171,11 @@ reads. Revocation stays the only kill switch.
                             plus a "signals" summary (children count,
                             reset count, concurrency strikes, last
                             connection activity) for the panel's
-                            flagged view.
+                            flagged view, and a "usage" marker
+                            (last door activity, and idle: an old
+                            account that has never been used — a
+                            housekeeping badge, separate from the
+                            suspicion flag on purpose).
 
 Engine toggle (stage 6):
 
@@ -265,6 +269,16 @@ SEGMENT_YELLOW = "yellow"
 SEGMENTS = (SEGMENT_GREEN, SEGMENT_YELLOW)
 
 RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
+
+#: The no-usage badge: a non-root account older than this with no
+#: use ever seen reads as idle in the panel — registered, but never
+#: used (a stray tap on an invite link, a test account, a friend
+#: who never got round to it). A housekeeping marker only, computed
+#: in the user list: it touches no access and is NOT the suspicion
+#: flag — the flag is a human's security judgement and its page
+#: stays clean of housekeeping noise.
+IDLE_AFTER_SECONDS = float(
+    os.environ.get("J4M_IDLE_AFTER_SECONDS", str(24 * 3600)))
 
 # Concurrency counting (the distinct-IP ceiling, see the counting
 # section of the Core class). Doors: each user gets one port in
@@ -2172,12 +2186,34 @@ class Core:
             }
         return signals
 
+    def _user_usage(self, row, sig, t):
+        """The no-usage marker for one user, derived only from
+        records the core already keeps — no new tracking anywhere.
+
+        "Use" here means a connection on one of the user's doors.
+        The core logs no subscription-fetch event, so a fetched-
+        but-never-connected account counts as unused; and door
+        reports live only in the attribution window (in memory, by
+        design — nothing there is history), so a concurrency strike
+        in the durable event log also counts as proof of use: a
+        breach cannot happen without connections. Idle is the
+        narrow remainder: not the public root, older than
+        IDLE_AFTER_SECONDS, and silent in every record above."""
+        last = sig["last_activity"]
+        idle = (
+            not row["is_public_root"]
+            and last is None
+            and sig["strikes"] == 0
+            and t - row["created_at"] > IDLE_AFTER_SECONDS
+        )
+        return {"last_activity": last, "idle": idle}
+
     def list_users(self):
         """The panel's user table: every account with its place in
-        the tree, its suspicion flag, and its signal summary. No
-        link tokens and no credentials — the panel revokes and
-        resets through the dedicated endpoints; it never needs to
-        see a live link."""
+        the tree, its suspicion flag, its signal summary and its
+        usage marker. No link tokens and no credentials — the panel
+        revokes and resets through the dedicated endpoints; it
+        never needs to see a live link."""
         with self.lock:
             rows = self.db.execute(
                 "SELECT id, parent_id, display_name, telegram_id,"
@@ -2187,12 +2223,14 @@ class Core:
                 " ORDER BY id"
             ).fetchall()
             signals = self._user_signals(rows)
+            t = now()
             users = []
             for r in rows:
                 u = dict(r)
                 for door_col in ("door_tcp", "door_hy2", "door_tuic"):
                     u.pop(door_col, None)
                 u["signals"] = signals[r["id"]]
+                u["usage"] = self._user_usage(r, signals[r["id"]], t)
                 users.append(u)
             return 200, {"users": users}
 
