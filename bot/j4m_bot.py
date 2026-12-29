@@ -22,7 +22,15 @@ Issuance law (from the design, not negotiable in code):
   * One Telegram account binds to exactly one user (the core enforces
     it; the bot just shows the result).
   * Every user has exactly two permanent links — subscription and
-    invite — and the bot hands out those, never fresh configs.
+    invite — and the bot hands out those. One delivery exception
+    (stage 9, sub-delivery fix): the «دریافت کانفیگ تازه» button
+    hands the user the CURRENT rendered links of their own live
+    subscription, inside the chat — the same credentials the
+    subscription itself serves at that minute, minted nowhere and
+    new in no way. It exists because a subscription update travels
+    the edge address it hangs off; when that edge dies for the
+    user, the update dies with it, and the chat is the one road
+    an edge outage cannot close.
   * At issuance the bot shows the red anti-sharing warning: the
     config is for one person's own devices, under a simultaneous-use
     ceiling; breaching the ceiling revokes that config. Sharing the
@@ -115,6 +123,35 @@ WELCOME_TEXT = "خوش آمدی! 🌿\n✅ کانفیگت ساخته شد\n👇 
 
 MENU_TEXT = "👇 منوی تو:"
 
+# The in-chat delivery (stage 9, sub-delivery fix): the user's own
+# current configs, handed over inside this chat. A subscription URL
+# hangs off one edge's address and its update travels that same
+# address — when the edge dies for the user, the update dies too.
+# Telegram is a road no edge outage closes.
+FRESH_TEXT = (
+    "📥 کانفیگ تازه‌ت — با آدرس فعال فعلی ساخته شده\n"
+    "👇 هر لینک رو کپی کن و توی اپت وارد کن:"
+)
+
+FRESH_SUB_TEXT = (
+    "🔗 لینک اشتراکت روی همهٔ آدرس‌ها\n"
+    "📌 هر کدوم رو جدا توی اپت اضافه کن؛ اگه یه آدرس از کار افتاد،"
+    " اون یکی هنوز آپدیت می‌شه:"
+)
+
+FRESH_FAILED_TEXT = (
+    "❌ الان کانفیگ تازه ساخته نشد\n"
+    "کمی بعد دوباره تلاش کن"
+)
+
+# Edge labels: the bot names each subscription address by the
+# edge's city — the first word of its registered name — in Persian
+# where we know it, the raw name where we don't.
+EDGE_CITY_FA = {
+    "zurich": "زوریخ",
+    "frankfurt": "فرانکفورت",
+}
+
 # The official channel (Amir's ruling, 29 Dec 2026): every entrant
 # is introduced to it — news, fake-version warnings and notices
 # live there and nowhere else, exactly what the channel itself
@@ -174,6 +211,12 @@ def cooldown_text(retry_after):
     )
 
 
+def edge_label(edge, index):
+    slug = (edge.get("name") or "").split("-", 1)[0].strip().lower()
+    city = EDGE_CITY_FA.get(slug, edge.get("name") or "")
+    return f"آدرس {fa_num(index + 1)} — {city}"
+
+
 def question_keyboard():
     return {
         "inline_keyboard": [
@@ -197,6 +240,7 @@ def menu_keyboard():
     return {
         "inline_keyboard": [
             [{"text": "🔗 کانفیگ من", "callback_data": "sub"}],
+            [{"text": "📥 دریافت کانفیگ تازه", "callback_data": "fresh"}],
             [{"text": "💌 لینک دعوت من", "callback_data": "invite"}],
             [{"text": "🔄 ریست کانفیگ", "callback_data": "reset_sub"}],
             [
@@ -261,6 +305,17 @@ class CoreClient:
         code, obj = self._call("GET", f"/telegram/users/{telegram_id}")
         if code == 200:
             return obj["user"], obj["links"]
+        return None
+
+    def telegram_delivery(self, telegram_id):
+        """The in-chat delivery payload for a bound account — the
+        user's current rendered configs, their subscription token
+        and every live edge host — or None."""
+        code, obj = self._call(
+            "GET", f"/telegram/users/{telegram_id}/delivery"
+        )
+        if code == 200:
+            return obj
         return None
 
     def telegram_register(self, invite_token, telegram_id, display_name):
@@ -360,6 +415,16 @@ class Bot:
         if self.sub_base:
             return f"{self.sub_base}/sub/{token}"
         return token
+
+    def edge_subscription_url(self, host, token):
+        """The same subscription, spelled on one edge's own
+        address: every edge fronts /sub/ on its port 80, so the
+        URL is that host plus the token path. Same token, another
+        road — if one host dies for the user, the other still
+        updates."""
+        if "://" in host:
+            return f"{host}/sub/{token}"
+        return f"http://{host}/sub/{token}"
 
     def invite_link(self, token):
         if self.username:
@@ -502,6 +567,36 @@ class Bot:
         )
         return self.tg.send_message(chat_id, text)
 
+    def _send_fresh_configs(self, chat_id, telegram_id):
+        """The second delivery road (stage 9, sub-delivery fix):
+        the user's CURRENT configs, delivered inside this chat.
+        Telegram reaches the user even when an edge does not, so an
+        edge outage can no longer starve the very update that would
+        heal it. The core renders at tap time against the current
+        edge assignment; nothing is minted, reset or rotated here —
+        the same live subscription, carried by hand. The follow-up
+        message spells the subscription URL on every live edge's
+        address, so the user can keep one fetch path per edge."""
+        delivery = self.core.telegram_delivery(telegram_id)
+        if delivery is None or not delivery.get("configs"):
+            return self.tg.send_message(chat_id, FRESH_FAILED_TEXT)
+        self.tg.send_message(
+            chat_id,
+            FRESH_TEXT + "\n\n" + "\n\n".join(delivery["configs"]),
+        )
+        token = delivery["subscription"]
+        lines = [FRESH_SUB_TEXT]
+        for i, edge in enumerate(delivery.get("edges") or []):
+            lines.append(
+                f"{edge_label(edge, i)}:\n"
+                + self.edge_subscription_url(edge["host"], token)
+            )
+        if len(lines) == 1:
+            # No live edge with a host: fall back to the one
+            # canonical subscription URL.
+            lines.append(self.subscription_url(token))
+        return self.tg.send_message(chat_id, "\n".join(lines))
+
     # -- callbacks ---------------------------------------------------------
     def _handle_callback(self, query):
         self.tg.answer_callback(query["id"])
@@ -533,6 +628,8 @@ class Bot:
                 "🔗 کانفیگ تو (فقط برای خودت):\n"
                 + self.subscription_url(links["subscription"]),
             )
+        if data == "fresh":
+            return self._send_fresh_configs(chat_id, telegram_id)
         if data == "invite":
             return self.tg.send_message(
                 chat_id,
