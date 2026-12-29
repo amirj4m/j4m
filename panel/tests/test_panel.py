@@ -193,8 +193,11 @@ class PanelTest(unittest.TestCase):
 
     def test_live_section_shows_door_attributed_ips(self):
         # A user with doors; the edge reports two households on the
-        # user's TCP door: the dashboard must attribute both IPs to
-        # the user.
+        # user's TCP door, each moving real two-way traffic: the
+        # dashboard must attribute both IPs to the user. (The
+        # report carries the usage half too — since the
+        # real-traffic floor, the live section shows counted IPs,
+        # and a bare connection alone no longer appears there.)
         code, root = self.core_call(
             "POST", "/admin/roots", {"display_name": "Live User"})
         self.assertEqual(code, 201, root)
@@ -206,7 +209,12 @@ class PanelTest(unittest.TestCase):
             "edge": "edge-1",
             "connections": [
                 {"door": door, "ip": "198.51.100.9", "ts": t},
-                {"door": door, "ip": "198.51.100.10", "ts": t}]})
+                {"door": door, "ip": "198.51.100.10", "ts": t}],
+            "usage": [
+                {"door": door, "ip": "198.51.100.9", "up": 4096,
+                 "down": 4096, "ts": t},
+                {"door": door, "ip": "198.51.100.10", "up": 4096,
+                 "down": 4096, "ts": t}]})
         self.assertEqual(code, 200)
         opener = self.browser()
         self.login(opener)

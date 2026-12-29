@@ -188,11 +188,17 @@ measurement only: no quota, no throttle, no cutoff reads this
 table in v1.
 
     POST /edges/stats       {"edge": ..., "connections": [...],
-                            "usage": [{"door": ..., "up": ...,
-                            "down": ..., "ts": ...}]} — the "usage"
-                            half is optional; reports without it
-                            (an older edge) are accepted and change
-                            no usage.
+                            "usage": [{"door": ..., "ip": ...,
+                            "up": ..., "down": ..., "ts": ...}]} —
+                            the "usage" half is optional; reports
+                            without it (an older edge) are accepted
+                            and change no usage. The "ip" in a usage
+                            row attributes the bytes to their source:
+                            it is what the concurrency ceiling reads
+                            (see COUNT_MIN_BYTES — only real traffic
+                            counts, never a bare connection). Rows
+                            without it ledger per door and qualify
+                            nobody.
     GET  /admin/users       every user dict now also carries
                             "usage_bytes": {today_up, today_down,
                             total_up, total_down} — today is the
@@ -325,6 +331,22 @@ MAX_DISTINCT_IPS = int(os.environ.get("J4M_MAX_DISTINCT_IPS", "3"))
 #: renumbering) without absorbing sharing.
 BREACH_GRACE_SECONDS = float(
     os.environ.get("J4M_BREACH_GRACE_SECONDS", "300"))
+#: The real-traffic floor for the ceiling (29 Dec 2026): an IP
+#: counts toward a user's distinct-IP window only when the bytes
+#: the edge attributes to it on that user's doors clear this total
+#: (up + down) inside the window AND at least one byte came back
+#: down from the node. A bare connect moves nothing; a probe
+#: payload only shouts up a port and the node never answers —
+#: internet background noise on a door can no longer impersonate
+#: a second household. (Before this floor, scanner noise on the
+#: first doors fired a breach and rotated the credentials of the
+#: linkless public root, which no real client could even be
+#: using — see the notebook, stage 9.) A genuine client clears
+#: the floor with
+#: its handshake and first request, and real sharing traffic runs
+#: orders of magnitude above it, so genuine sharing is counted
+#: exactly as before.
+COUNT_MIN_BYTES = int(os.environ.get("J4M_COUNT_MIN_BYTES", "1024"))
 #: Breaches inside a week that escalate rotation into revocation.
 BREACH_STRIKES_TO_REVOKE = 3
 
@@ -515,7 +537,12 @@ class Core:
         # over-ceiling ts in the current crossing; user id -> when
         # their last breach fired (a new strike must wait until the
         # data that caused the previous one has left the window).
+        # (door, ip) -> [(ts, up, down)] byte deltas: the ceiling
+        # counts only IPs whose traffic clears the real-traffic
+        # floor, so the byte attribution is kept per source IP,
+        # not just per door.
         self._door_conns = {}
+        self._door_bytes = {}
         self._over_since = {}
         self._fired_at = {}
         # Deployment values for rendered configs, from the environment.
@@ -2410,17 +2437,34 @@ class Core:
     # range to the node and reports, per accepted connection, only
     # (door, source IP, time) — it holds no user data and learns
     # nothing; the core alone knows which user a door belongs to.
+    #
+    # What COUNTS toward the ceiling, though, is not the connection
+    # event but the traffic (29 Dec 2026): the edge's byte deltas
+    # are attributed per (door, source IP), and an IP enters the
+    # count only when its bytes on the user's doors clear the
+    # real-traffic floor (COUNT_MIN_BYTES in total, with at least
+    # one byte back down from the node). Connection events still
+    # feed liveness (the panel's last-activity signal), but a bare
+    # connect — a port scan, a banner grab, internet background
+    # noise — moves no counted bytes and can never become a
+    # strike. Before this split, exactly that noise fired a
+    # breach on the linkless public root — five scanner IPs on
+    # the first doors, credentials rotated for a "sharing" that
+    # never happened, because the anchor has no live links and
+    # no real client could have been on its doors at all.
 
     def ingest_edge_stats(self, edge_name, connections, usage=None):
         """One edge report: connections [{door, ip, ts}] and,
-        optionally, byte deltas [{door, up, down, ts}]. The
-        connections are stored in memory only — a core restart
-        forgets the window and the next reports (a minute apart)
-        rebuild it; nothing there is history. The byte deltas are
-        the opposite: they land in the durable usage ledger
-        (usage_daily) in this same commit. A report without the
-        usage half (an older edge) is accepted and changes no
-        usage."""
+        optionally, byte deltas [{door, ip, up, down, ts}] (the ip
+        is present on edges new enough to attribute bytes per
+        source; older edges omit it and their bytes ledger per door
+        only, qualifying nobody). The connections are stored in
+        memory only — a core restart forgets the window and the
+        next reports (a minute apart) rebuild it; nothing there is
+        history. The byte deltas are the opposite: they land in the
+        durable usage ledger (usage_daily) in this same commit. A
+        report without the usage half (an older edge) is accepted
+        and changes no usage."""
         with self.lock:
             t = now()
             for c in connections or []:
@@ -2466,6 +2510,15 @@ class Core:
             user_id = owners.get(door)
             if user_id is None or (up == 0 and down == 0):
                 continue
+            ip = entry.get("ip")
+            if ip:
+                # The ceiling's half of the delta: attributed to
+                # the source that actually moved the bytes, kept
+                # in the in-memory window beside the connection
+                # events. Rows without an ip (an older edge) are
+                # ledgered per door below and qualify nobody.
+                self._door_bytes.setdefault(
+                    (door, str(ip)), []).append((ts, up, down))
             self.db.execute(
                 "INSERT INTO usage_daily"
                 " (user_id, day, up_bytes, down_bytes)"
@@ -2485,10 +2538,33 @@ class Core:
         self._door_conns = {
             d: ev for d, ev in self._door_conns.items() if ev
         }
+        self._door_bytes = {
+            key: [e for e in entries if e[0] >= cutoff]
+            for key, entries in self._door_bytes.items()
+        }
+        self._door_bytes = {
+            k: ev for k, ev in self._door_bytes.items() if ev
+        }
 
-    def _live_ips(self):
-        """{user_code: {ip, ...}} over the window, via the doors.
-        Caller holds the lock."""
+    def _counted_ips(self):
+        """{user_code: {ip, ...}} over the window — the IPs that
+        count toward the ceiling. An IP qualifies only when the
+        bytes attributed to it on the user's doors clear the
+        real-traffic floor: at least COUNT_MIN_BYTES in total and
+        at least one byte back down from the node (see the
+        COUNT_MIN_BYTES note). Connection events alone never
+        qualify anyone — they are liveness, not use. Caller holds
+        the lock; the byte window is pruned on every ingest."""
+        totals = {}
+        for (door, ip), entries in self._door_bytes.items():
+            acc = totals.setdefault((door, ip), [0, 0])
+            for _ts, up, down in entries:
+                acc[0] += up
+                acc[1] += down
+        qualified = {}
+        for (door, ip), (up, down) in totals.items():
+            if down > 0 and up + down >= COUNT_MIN_BYTES:
+                qualified.setdefault(door, set()).add(ip)
         by_user = {}
         for r in self.db.execute(
             "SELECT user_code, door_tcp, door_hy2, door_tuic"
@@ -2497,8 +2573,7 @@ class Core:
         ).fetchall():
             ips = set()
             for door in (r["door_tcp"], r["door_hy2"], r["door_tuic"]):
-                for ip, _ts in self._door_conns.get(door, []):
-                    ips.add(ip)
+                ips |= qualified.get(door, set())
             if ips:
                 by_user[r["user_code"]] = ips
         return by_user
@@ -2511,7 +2586,7 @@ class Core:
         their own apps) and a strike is recorded. The third strike
         inside a week revokes the account outright — rotation was
         offered and the sharing went on."""
-        by_user = self._live_ips()
+        by_user = self._counted_ips()
         codes = {
             r["user_code"]: r["id"]
             for r in self.db.execute(
@@ -2566,9 +2641,12 @@ class Core:
 
     def live_view(self):
         """What the panel shows about right now: per-user distinct
-        source IPs inside the window, and who is over the ceiling."""
+        source IPs inside the window, and who is over the ceiling.
+        These are the counted IPs (the real-traffic floor applied)
+        — the same set the ceiling itself reads, so the panel can
+        never show a "sharing" the system would not act on."""
         with self.lock:
-            by_user = self._live_ips()
+            by_user = self._counted_ips()
             return 200, {
                 "window_seconds": STATS_WINDOW_SECONDS,
                 "ceiling": MAX_DISTINCT_IPS,
