@@ -269,6 +269,20 @@ EDGE_REPORT_INTERVAL_SECONDS = float(
 EDGE_STALE_SECONDS = float(
     os.environ.get(
         "J4M_EDGE_STALE_SECONDS", str(3 * EDGE_REPORT_INTERVAL_SECONDS)))
+# The Iran eye's half of the verdict: an edge is BLOCKED when the
+# eye has failed to reach it this many times in a row, spread over
+# at least this long — a momentary wobble on one phone's network is
+# not a block, and neither is one bad minute.
+EYE_BLOCK_REPORTS = int(os.environ.get("J4M_EYE_BLOCK_REPORTS", "3"))
+EYE_BLOCK_SPAN_SECONDS = float(
+    os.environ.get("J4M_EYE_BLOCK_SPAN_SECONDS", "180"))
+#: How long without any eye report before the eye's own silence is
+#: raised as an alarm event. Silence never rotates anything by
+#: itself: the eye may be dead precisely because everything is fine
+#: and its battery died — or because Iran went dark, which is a
+#: bigger story than one edge.
+EYE_SILENCE_SECONDS = float(
+    os.environ.get("J4M_EYE_SILENCE_SECONDS", "900"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -625,6 +639,29 @@ class Core:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_name"
             " ON edges(name)"
         )
+        # The eye's witness, kept on the same row: the latest report
+        # (reachable?, latency, when), the current run of consecutive
+        # failures and when it began (the block verdict needs both a
+        # count and a span), whether the silence alarm has already
+        # fired for this quiet episode, and the verdict the state
+        # machine last settled on (transitions are events; the column
+        # is just the current value).
+        for col, ddl in (
+            ("eye_reachable", "ALTER TABLE edges ADD COLUMN"
+             " eye_reachable INTEGER"),
+            ("eye_latency_ms", "ALTER TABLE edges ADD COLUMN"
+             " eye_latency_ms REAL"),
+            ("eye_ts", "ALTER TABLE edges ADD COLUMN eye_ts REAL"),
+            ("eye_fail_streak", "ALTER TABLE edges ADD COLUMN"
+             " eye_fail_streak INTEGER NOT NULL DEFAULT 0"),
+            ("eye_streak_start", "ALTER TABLE edges ADD COLUMN"
+             " eye_streak_start REAL"),
+            ("eye_silence_fired", "ALTER TABLE edges ADD COLUMN"
+             " eye_silence_fired INTEGER NOT NULL DEFAULT 0"),
+            ("verdict", "ALTER TABLE edges ADD COLUMN verdict TEXT"),
+        ):
+            if col not in edge_cols:
+                self.db.execute(ddl)
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -1259,23 +1296,108 @@ class Core:
                     " last_target_ok = ? WHERE id = ?",
                     (t, 1 if target_ok else 0, edge_id),
                 )
+            row = self._evaluate_edge(self._edge_row_by_name(name), t)
             self.db.commit()
-            row = self._edge_row_by_name(name)
             return 200, {"ok": True, "edge": row["name"],
-                         "verdict": self._verdict_of(row, t)}
+                         "verdict": row["verdict"]}
+
+    def eye_report(self, name, reachable, latency_ms=None):
+        """One reachability report from the Iran eye about one edge.
+        The eye is a witness, not a judge: it says only "from here,
+        this edge answered / did not answer". The verdict — and
+        anything that follows from it — is the core's. Reports about
+        edges the core has never heard of are refused: a typo'd name
+        on the eye must fail loudly, not silently witness nothing."""
+        with self.lock:
+            t = now()
+            row = self._edge_row_by_name(name)
+            if row is None:
+                return 404, {"error": "unknown edge"}
+            if reachable:
+                streak, streak_start = 0, None
+            else:
+                streak = (row.get("eye_fail_streak") or 0) + 1
+                streak_start = row.get("eye_streak_start")
+                if streak == 1 or streak_start is None:
+                    streak_start = t
+            self.db.execute(
+                "UPDATE edges SET eye_reachable = ?,"
+                " eye_latency_ms = ?, eye_ts = ?,"
+                " eye_fail_streak = ?, eye_streak_start = ?,"
+                " eye_silence_fired = 0 WHERE id = ?",
+                (1 if reachable else 0, latency_ms, t, streak,
+                 streak_start, row["id"]),
+            )
+            row = self._evaluate_edge(self._edge_row_by_name(name), t)
+            self.db.commit()
+            return 200, {"ok": True, "edge": row["name"],
+                         "verdict": row["verdict"]}
 
     def _verdict_of(self, row, t):
         """The state machine's current read of one edge (stage 8).
-        Caller holds the lock. States: "unknown" (never heard from),
-        "ok" (pulse fresh), "down" (pulse stale past three report
-        intervals — broken or silent; silence is never read as a
-        block). The eye-driven states ("suspect", "blocked") join
-        this machine with the eye collector."""
+        Caller holds the lock. States:
+            unknown — never heard from;
+            ok      — pulse fresh, the eye (if it reports) reaches it;
+            suspect — the eye is failing, but not yet long or often
+                      enough to call it a block;
+            blocked — the eye has failed EYE_BLOCK_REPORTS times in
+                      a row over at least EYE_BLOCK_SPAN_SECONDS
+                      WHILE the pulse stayed fresh: alive, but
+                      unreachable from Iran — blocked, not broken;
+            down    — pulse stale past three report intervals:
+                      broken or silent, which is never read as a
+                      block (a dead edge cannot be "blocked", and a
+                      silent eye cannot convict one either)."""
         if row.get("last_heartbeat") is None:
             return "unknown"
         if t - row["last_heartbeat"] > EDGE_STALE_SECONDS:
             return "down"
+        streak = row.get("eye_fail_streak") or 0
+        if streak > 0:
+            start = row.get("eye_streak_start")
+            if (
+                streak >= EYE_BLOCK_REPORTS
+                and start is not None
+                and t - start >= EYE_BLOCK_SPAN_SECONDS
+            ):
+                return "blocked"
+            return "suspect"
         return "ok"
+
+    def _evaluate_edge(self, row, t):
+        """Settle one edge's verdict at time t: record the transition
+        as an audit event when the state changes, and raise the
+        eye-silence alarm (once per quiet episode) when a known eye
+        has gone quiet. Returns the fresh row. Caller holds the lock
+        and commits."""
+        new_verdict = self._verdict_of(row, t)
+        old_verdict = row.get("verdict") or "unknown"
+        if new_verdict != old_verdict:
+            self.db.execute(
+                "UPDATE edges SET verdict = ? WHERE id = ?",
+                (new_verdict, row["id"]),
+            )
+            self._event("edge_verdict", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "from": old_verdict, "to": new_verdict,
+            })
+            row = {**row, "verdict": new_verdict}
+        eye_ts = row.get("eye_ts")
+        if (
+            eye_ts is not None
+            and t - eye_ts > EYE_SILENCE_SECONDS
+            and not row.get("eye_silence_fired")
+        ):
+            self.db.execute(
+                "UPDATE edges SET eye_silence_fired = 1 WHERE id = ?",
+                (row["id"],),
+            )
+            self._event("eye_silent", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "silent_seconds": round(t - eye_ts, 1),
+            })
+            row = {**row, "eye_silence_fired": 1}
+        return row
 
     def _edge_view(self, row, t):
         """One edge as the panel and the admin API show it: the row,
@@ -1286,18 +1408,31 @@ class Core:
             None if beat is None else round(t - beat, 1))
         view["alive"] = bool(
             beat is not None and t - beat <= EDGE_STALE_SECONDS)
+        eye_ts = view.get("eye_ts")
+        view["eye_age_seconds"] = (
+            None if eye_ts is None else round(t - eye_ts, 1))
+        view["eye_silent"] = bool(
+            eye_ts is not None and t - eye_ts > EYE_SILENCE_SECONDS)
         view["verdict"] = self._verdict_of(view, t)
         return view
 
     def admin_edges(self):
-        """The stage-8 fleet view: every edge with liveness and
-        verdict, plus the nodes' last heartbeats (from the existing
-        node heartbeat events — the same scan the dashboard does)."""
+        """The stage-8 fleet view: every edge with liveness, eye
+        state and verdict, plus the nodes' last heartbeats (from
+        the existing node heartbeat events — the same scan the
+        dashboard does). Reading evaluates the state machine first,
+        so a verdict that ripened since the last report — a pulse
+        that went stale, a silence that crossed its line — is
+        settled and audited here, not left waiting for traffic."""
         with self.lock:
             t = now()
-            rows = self.db.execute(
-                "SELECT * FROM edges ORDER BY id"
-            ).fetchall()
+            rows = [
+                self._evaluate_edge(dict(r), t)
+                for r in self.db.execute(
+                    "SELECT * FROM edges ORDER BY id"
+                ).fetchall()
+            ]
+            self.db.commit()
             last_beat = {}
             for r in self.db.execute(
                 "SELECT ts, payload FROM events"
@@ -1855,10 +1990,17 @@ class Core:
             }
 
 
-def make_handler(core, api_tokens):
+def make_handler(core, api_tokens, eye_token=None):
     if isinstance(api_tokens, str):
         api_tokens = {api_tokens}
     bearer_values = {f"Bearer {t}" for t in api_tokens if t}
+    # The eye's credential stands apart from the API tokens: it
+    # authorises POST /eye/report and nothing else, and no API token
+    # authorises that route. The eye is a phone in someone else's
+    # pocket; its compromise must buy an attacker exactly one thing —
+    # lying about reachability — and even that only feeds a verdict
+    # that also needs the edge's own pulse to agree.
+    eye_bearer = f"Bearer {eye_token}" if eye_token else None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1989,13 +2131,37 @@ def make_handler(core, api_tokens):
             return self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            path = urlparse(self.path).path
+            parts = [p for p in path.split("/") if p]
+            if path == "/eye/report":
+                # The eye's route, on the eye's credential alone.
+                if eye_bearer is None or \
+                        self.headers.get("Authorization") != eye_bearer:
+                    return self._send(401, {"error": "unauthorized"})
+                body = self._body()
+                if body is None:
+                    return self._send(400, {"error": "invalid json"})
+                edge = body.get("edge")
+                reachable = body.get("reachable")
+                latency = body.get("latency_ms")
+                if not isinstance(edge, str) or not edge \
+                        or not isinstance(reachable, bool):
+                    return self._send(
+                        400, {"error": "edge and reachable required"})
+                if latency is not None and (
+                        not isinstance(latency, (int, float))
+                        or isinstance(latency, bool)):
+                    return self._send(
+                        400, {"error": "latency_ms must be a number"})
+                code, obj = core.eye_report(
+                    edge, reachable,
+                    None if latency is None else float(latency))
+                return self._send(code, obj)
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
             body = self._body()
             if body is None:
                 return self._send(400, {"error": "invalid json"})
-            path = urlparse(self.path).path
-            parts = [p for p in path.split("/") if p]
             if (
                 len(parts) == 3
                 and parts[0] == "nodes"
@@ -2191,6 +2357,9 @@ def main():
     edge_token = os.environ.get("J4M_CORE_EDGE_TOKEN")
     if edge_token:
         api_tokens.add(edge_token)
+    # The eye's credential (stage 8) is deliberately NOT an API
+    # token: it reaches the one collector route and nothing else.
+    eye_token = os.environ.get("J4M_CORE_EYE_TOKEN")
     db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))
@@ -2212,7 +2381,8 @@ def main():
                     pass  # a failed pass is recorded by the checker
                 time.sleep(watch_hours * 3600)
         threading.Thread(target=_watch, daemon=True).start()
-    server = ThreadingHTTPServer((host, port), make_handler(core, api_tokens))
+    server = ThreadingHTTPServer(
+        (host, port), make_handler(core, api_tokens, eye_token))
     print(f"J4M core listening on {host}:{port} (db: {db_path})")
     server.serve_forever()
 

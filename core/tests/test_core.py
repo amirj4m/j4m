@@ -1980,6 +1980,102 @@ class Stage8Test(unittest.TestCase):
         self.assertFalse(view["alive"])
         self.assertEqual(view["verdict"], "down")
 
+    # -- the eye and the verdict machine ------------------------------
+
+    def eye(self, name, reachable, token = EYE_TOKEN):
+        return self.call(
+            "POST", "/eye/report",
+            {"edge": name, "reachable": reachable,
+             "latency_ms": 42 if reachable else None,
+             "ts": time.time()},
+            token = token)
+
+    def test_eye_route_answers_only_to_the_eye_token(self):
+        self.heartbeat("edge-eye-auth")
+        # The core's own token does not open the eye's route...
+        code, _ = self.eye("edge-eye-auth", True, token = TEST_TOKEN)
+        self.assertEqual(code, 401)
+        # ...no token does not...
+        code, _ = self.eye("edge-eye-auth", True, token = None)
+        self.assertEqual(code, 401)
+        # ...the eye token does...
+        code, obj = self.eye("edge-eye-auth", True)
+        self.assertEqual(code, 200, obj)
+        # ...and the eye token opens nothing else.
+        code, _ = self.call("GET", "/admin/edges", token = EYE_TOKEN)
+        self.assertEqual(code, 401)
+        code, _ = self.call("POST", "/edges/heartbeat",
+                            {"edge": "edge-eye-auth",
+                             "target_ok": True},
+                            token = EYE_TOKEN)
+        self.assertEqual(code, 401)
+
+    def test_eye_report_about_an_unknown_edge_is_refused(self):
+        code, obj = self.eye("edge-never-heard-of", False)
+        self.assertEqual(code, 404, obj)
+
+    def test_eye_failures_walk_suspect_then_blocked_then_ok(self):
+        self.heartbeat("edge-eye")
+        code, obj = self.eye("edge-eye", False)
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["verdict"], "suspect")
+        self.eye("edge-eye", False)
+        code, obj = self.eye("edge-eye", False)
+        self.assertEqual(obj["verdict"], "blocked")
+        view = self.edge_view("edge-eye")
+        self.assertEqual(view["verdict"], "blocked")
+        self.assertEqual(view["eye_fail_streak"], 3)
+        # Every transition is in the audit log, in order.
+        transitions = [
+            (e["payload"]["from"], e["payload"]["to"])
+            for e in self.events("edge_verdict")
+            if e["payload"].get("edge") == "edge-eye"
+        ]
+        self.assertEqual(
+            transitions,
+            [("unknown", "ok"), ("ok", "suspect"),
+             ("suspect", "blocked")])
+        # The eye reaching it again clears the verdict.
+        code, obj = self.eye("edge-eye", True)
+        self.assertEqual(obj["verdict"], "ok")
+        view = self.edge_view("edge-eye")
+        self.assertEqual(view["eye_fail_streak"], 0)
+        self.assertEqual(view["eye_reachable"], 1)
+
+    def test_blocked_needs_a_live_pulse(self):
+        # The eye convicts only an edge that is demonstrably alive:
+        # an edge whose pulse has gone stale reads down, and eye
+        # failures against it change nothing.
+        self.heartbeat("edge-dead")
+        time.sleep(3.5)
+        for _ in range(3):
+            code, obj = self.eye("edge-dead", False)
+            self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["verdict"], "down")
+        self.assertEqual(self.edge_view("edge-dead")["verdict"], "down")
+
+    def test_eye_silence_raises_an_alarm_and_nothing_more(self):
+        self.heartbeat("edge-watched")
+        code, _ = self.eye("edge-watched", True)
+        self.assertEqual(code, 200)
+        time.sleep(3.5)
+        # The edge's own pulse is fresh (only the EYE has gone
+        # quiet), and a read settles the state machine: the silence
+        # crosses its line and the alarm event lands — once.
+        self.heartbeat("edge-watched")
+        view = self.edge_view("edge-watched")
+        self.assertTrue(view["eye_silent"])
+        self.assertEqual(view["verdict"], "ok")
+        silent = [e for e in self.events("eye_silent")
+                  if e["payload"].get("edge") == "edge-watched"]
+        self.assertEqual(len(silent), 1)
+        self.edge_view("edge-watched")
+        silent = [e for e in self.events("eye_silent")
+                  if e["payload"].get("edge") == "edge-watched"]
+        self.assertEqual(len(silent), 1)
+        # And silence alone never touches a verdict or a rotation.
+        self.assertEqual(self.events("edge_rotated"), [])
+
     def test_admin_edges_carries_node_heartbeats(self):
         code, _ = self.call("POST", "/nodes/heartbeat",
                             {"node": "node-1", "engine": "singbox"})
