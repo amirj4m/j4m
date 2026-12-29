@@ -1587,6 +1587,24 @@ class ConcurrentCountingTest(unittest.TestCase):
             return e.code, e.read().decode()
 
     def report(self, door, ips):
+        """Real clients: a connection event per IP plus the
+        two-way traffic a genuine session moves — the ceiling
+        counts only IPs whose bytes clear the real-traffic floor,
+        so a counting report must carry both halves."""
+        t = time.time()
+        code, obj = self.call("POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": door, "ip": ip, "ts": t} for ip in ips],
+            "usage": [
+                {"door": door, "ip": ip, "up": 4096, "down": 4096,
+                 "ts": t} for ip in ips],
+        })
+        self.assertEqual(code, 200, obj)
+
+    def report_bare(self, door, ips):
+        """Scanner pattern: connection events and nothing else —
+        a bare connect moves no bytes."""
         t = time.time()
         code, obj = self.call("POST", "/edges/stats", {
             "edge": "edge-1",
@@ -1594,6 +1612,34 @@ class ConcurrentCountingTest(unittest.TestCase):
                 {"door": door, "ip": ip, "ts": t} for ip in ips],
         })
         self.assertEqual(code, 200, obj)
+
+    def report_usage(self, door, rows):
+        """Custom byte shapes: [{ip, up, down}] (ip may be None
+        for an older edge's unattributed rows)."""
+        t = time.time()
+        usage = []
+        for r in rows:
+            row = {"door": door, "up": r["up"], "down": r["down"],
+                   "ts": t}
+            if r.get("ip") is not None:
+                row["ip"] = r["ip"]
+            usage.append(row)
+        code, obj = self.call("POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": door, "ip": r["ip"], "ts": t}
+                for r in rows if r.get("ip") is not None],
+            "usage": usage,
+        })
+        self.assertEqual(code, 200, obj)
+
+    def breaches_for(self, user_id):
+        code, obj = self.call("GET", "/events")
+        self.assertEqual(code, 200, obj)
+        return [
+            e for e in obj["events"]
+            if e["kind"] == "concurrent_breach"
+            and e["payload"].get("user_id") == user_id]
 
     def test_user_gets_doors_and_config_points_at_them(self):
         code, root = self.call("POST", "/admin/roots",
@@ -1666,6 +1712,100 @@ class ConcurrentCountingTest(unittest.TestCase):
             if e["kind"] == "concurrent_breach"
             and e["payload"].get("user_id") == user_id)
         self.assertEqual(strikes, 1)
+
+    def test_scanner_noise_never_counts(self):
+        """The 29 Dec 2026 finding: bare connects from many IPs —
+        port scans and banner grabs on a door — move no traffic,
+        so they must never enter the count, however often they
+        repeat. Before the real-traffic floor, exactly this
+        pattern fired a breach and rotated the credentials of the
+        linkless public root, whose doors no real client could
+        have been using at all."""
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Scanned"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        code, bundle_before = self.fetch_sub(
+            root["links"]["subscription"])
+        self.assertEqual(code, 200)
+        noise = [f"192.0.2.{n}" for n in range(1, 8)]
+        for _ in range(3):
+            self.report_bare(door, noise)
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(
+            live["users"].get(ucode, {}).get("distinct_ips", 0), 0)
+        # No breach, no rotation (the bundle is byte-identical),
+        # no strike, account untouched.
+        self.assertEqual(self.breaches_for(user_id), [])
+        code, bundle_after = self.fetch_sub(
+            root["links"]["subscription"])
+        self.assertEqual(code, 200)
+        self.assertEqual(bundle_before, bundle_after)
+        code, obj = self.call("GET", f"/users/{user_id}")
+        self.assertEqual(obj["user"]["status"], "active")
+
+    def test_up_only_and_below_floor_traffic_do_not_count(self):
+        """Bytes alone are not enough either. A probe that only
+        shouts up the port — the node never answers, down stays
+        zero — and a two-way trickle under the floor both stay
+        uncounted; only real two-way traffic above the floor
+        enters the count."""
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Probed"})
+        self.assertEqual(code, 201, root)
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        self.report_usage(door, [
+            {"ip": "198.51.100.10", "up": 60000, "down": 0},
+            {"ip": "198.51.100.11", "up": 300, "down": 300},
+            {"ip": "198.51.100.12", "up": 2000, "down": 2000},
+        ])
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(live["users"][ucode]["distinct_ips"], 1)
+        self.assertEqual(live["users"][ucode]["ips"],
+                         ["198.51.100.12"])
+        self.assertFalse(live["users"][ucode]["over_ceiling"])
+
+    def test_noise_does_not_pad_a_real_count(self):
+        """The ceiling in this class is two: two real households
+        plus a crowd of bare scanner connects is a count of two,
+        not a breach."""
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Mostly Real"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        self.report(door, ["203.0.113.1", "203.0.113.2"])
+        self.report_bare(
+            door, [f"192.0.2.{n}" for n in range(1, 6)])
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(live["users"][ucode]["distinct_ips"], 2)
+        self.assertFalse(live["users"][ucode]["over_ceiling"])
+        self.assertEqual(self.breaches_for(user_id), [])
+
+    def test_unattributed_bytes_qualify_nobody(self):
+        """An older edge reports byte deltas per door with no
+        source IP: the usage ledger takes them, but the ceiling
+        cannot attribute them, so they count for nobody — the
+        safe side of a mixed fleet during a rollout."""
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Old Edge"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        self.report_bare(
+            door, ["203.0.113.1", "203.0.113.2", "203.0.113.3"])
+        self.report_usage(door, [
+            {"ip": None, "up": 90000, "down": 90000},
+        ])
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(
+            live["users"].get(ucode, {}).get("distinct_ips", 0), 0)
+        self.assertEqual(self.breaches_for(user_id), [])
 
 
 class ConcurrentEpisodeTest(unittest.TestCase):
@@ -1754,11 +1894,17 @@ class ConcurrentEpisodeTest(unittest.TestCase):
         ips = ["203.0.113.1", "203.0.113.2", "203.0.113.3"]
 
         def report():
+            # Real sharing: connection events plus the two-way
+            # traffic that clears the real-traffic floor — the
+            # ceiling counts traffic, not bare connections.
             t = time.time()
             code, obj = self.call("POST", "/edges/stats", {
                 "edge": "edge-1",
                 "connections": [
-                    {"door": door, "ip": ip, "ts": t} for ip in ips]})
+                    {"door": door, "ip": ip, "ts": t} for ip in ips],
+                "usage": [
+                    {"door": door, "ip": ip, "up": 4096,
+                     "down": 4096, "ts": t} for ip in ips]})
             self.assertEqual(code, 200, obj)
 
         report()

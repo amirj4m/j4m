@@ -29,13 +29,18 @@ Environment:
                            accepts (the door it arrived on + the real
                            source IP + the time) to the core, which
                            counts distinct source IPs per door owner.
-                           The same report carries per-door byte
-                           deltas (usage accounting): the edge is the
-                           one place every byte passes, so it counts
-                           what it relays, per door and per direction
-                           — up is client -> node, down is node ->
-                           client — and the core accumulates the
-                           deltas per user per day. The edge still
+                           The same report carries byte deltas
+                           (usage accounting): the edge is the one
+                           place every byte passes, so it counts what
+                           it relays, per door, per direction and per
+                           source IP — up is client -> node, down is
+                           node -> client — and the core accumulates
+                           the deltas per user per day for the ledger,
+                           and reads the per-IP split for the ceiling:
+                           only an IP that actually moved traffic
+                           counts as a connection there, so a bare
+                           scan of a door can no longer impersonate
+                           a user (29 Dec 2026). The edge still
                            holds no user data of any kind — a door is
                            just a port number here; without these
                            variables it reports nothing and behaves
@@ -154,51 +159,66 @@ CONNECTION_LOG = ConnectionLog()
 
 
 class ByteCounter:
-    """Per-door byte totals for usage accounting. Counters are
-    cumulative since process start; the reporter sends only the
-    delta against the baseline of what the core has already
-    acknowledged, and the baseline moves only after a report lands
-    (commit). A failed report therefore re-sends the same bytes in
-    the next delta — nothing lost, nothing counted twice. A restart
-    zeroes counters and baseline together: the bytes of at most one
-    report interval vanish, and nothing can ever be double-counted.
-    The counters live in memory on purpose; the durable ledger is
-    the core's, accumulated from these deltas."""
+    """Byte totals for usage accounting, counted per (door, source
+    IP): the core sums the rows back up per door for its usage
+    ledger, and reads the per-IP split for the concurrency ceiling
+    — only an IP that actually moved traffic counts there, so a
+    bare connect (a port scan) leaves no counted bytes behind.
+    Counters are cumulative since process start; the reporter
+    sends only the delta against the baseline of what the core
+    has already acknowledged, and the baseline moves only after a
+    report lands (commit). A failed report therefore re-sends the
+    same bytes in the next delta — nothing lost, nothing counted
+    twice. A restart zeroes counters and baseline together: the
+    bytes of at most one report interval vanish, and nothing can
+    ever be double-counted. The counters live in memory on
+    purpose; the durable ledger is the core's, accumulated from
+    these deltas. An add without an IP (ip=None) is the
+    unattributed bucket: its rows carry no "ip" field, the core
+    ledgers them per door, and they qualify nobody."""
 
     def __init__(self):
-        self.totals = {}    # door -> [up, down] since process start
-        self.reported = {}  # door -> [up, down] at the last ack
+        self.totals = {}    # (door, ip) -> [up, down] since start
+        self.reported = {}  # (door, ip) -> [up, down] at last ack
 
-    def add(self, door, up=0, down=0):
+    def add(self, door, up=0, down=0, ip=None):
         if door is None:
             return
-        t = self.totals.setdefault(int(door), [0, 0])
+        key = (int(door), str(ip) if ip is not None else None)
+        t = self.totals.setdefault(key, [0, 0])
         t[0] += int(up)
         t[1] += int(down)
 
     def deltas(self):
         """Report rows for everything the core has not yet
-        acknowledged: [{door, up, down, ts}]. A pure read — nothing
+        acknowledged: [{door, ip, up, down, ts}] — the "ip" field
+        is present only on attributed rows. A pure read — nothing
         is marked as sent until commit() runs."""
         rows = []
         t = time.time()
-        for door, (up, down) in sorted(self.totals.items()):
-            base_up, base_down = self.reported.get(door, (0, 0))
+        for (door, ip), (up, down) in sorted(
+            self.totals.items(),
+            key=lambda kv: (kv[0][0], kv[0][1] or ""),
+        ):
+            base_up, base_down = self.reported.get((door, ip), (0, 0))
             if up > base_up or down > base_down:
-                rows.append({
+                row = {
                     "door": door,
                     "up": up - base_up,
                     "down": down - base_down,
                     "ts": t,
-                })
+                }
+                if ip is not None:
+                    row["ip"] = ip
+                rows.append(row)
         return rows
 
     def commit(self):
         """The last report landed: everything counted so far is
         the new baseline."""
         self.reported = {
-            door: (up, down)
-            for door, (up, down) in self.totals.items()
+            key: (up, down)
+            for key, (up, down) in self.totals.items()
         }
 
 
@@ -307,11 +327,12 @@ async def _pipe(reader, writer, on_bytes=None):
 async def _tcp_handle(client_reader, client_writer, target_port,
                       listen_port=None):
     peername = client_writer.get_extra_info("peername")
+    peer_ip = peername[0] if peername else None
     if peername:
         # Counting: which door this connection arrived on, and the
         # real source behind it. Recorded at accept time; the
         # forward itself is unchanged.
-        CONNECTION_LOG.record(listen_port, peername[0])
+        CONNECTION_LOG.record(listen_port, peer_ip)
     try:
         node_reader, node_writer = await asyncio.open_connection(
             TARGET_HOST, target_port
@@ -321,12 +342,16 @@ async def _tcp_handle(client_reader, client_writer, target_port,
         return
     # Byte counting rides the pipes themselves: every chunk is
     # counted in the direction it travels, on the door it arrived
-    # on. Up is client -> node; down is node -> client.
+    # on, attributed to the connection's source — the core's
+    # ceiling counts only IPs that actually moved bytes. Up is
+    # client -> node; down is node -> client.
     await asyncio.gather(
         _pipe(client_reader, node_writer,
-              lambda n: BYTE_COUNTER.add(listen_port, up=n)),
+              lambda n: BYTE_COUNTER.add(listen_port, up=n,
+                                         ip=peer_ip)),
         _pipe(node_reader, client_writer,
-              lambda n: BYTE_COUNTER.add(listen_port, down=n)),
+              lambda n: BYTE_COUNTER.add(listen_port, down=n,
+                                         ip=peer_ip)),
     )
     for w in (client_writer, node_writer):
         try:
@@ -360,8 +385,10 @@ class _UdpUpstream(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data, addr):
-        # Down: node -> client, counted on the listener's door.
-        BYTE_COUNTER.add(self.relay.listen_port, down=len(data))
+        # Down: node -> client, counted on the listener's door,
+        # attributed to the session's client.
+        BYTE_COUNTER.add(self.relay.listen_port, down=len(data),
+                         ip=self.client_addr[0])
         self.relay.send_to_client(data, self.client_addr)
 
     def error_received(self, exc):
@@ -413,10 +440,11 @@ class _UdpListener(asyncio.DatagramProtocol):
             entry["transport"].close()
 
     def datagram_received(self, data, addr):
-        # Up: client -> node. Counted at receipt on this door —
-        # the datagram crossed the edge addressed to the node,
-        # whether it rides an open session or waits for one.
-        BYTE_COUNTER.add(self.listen_port, up=len(data))
+        # Up: client -> node. Counted at receipt on this door,
+        # attributed to the sender — the datagram crossed the edge
+        # addressed to the node, whether it rides an open session
+        # or waits for one.
+        BYTE_COUNTER.add(self.listen_port, up=len(data), ip=addr[0])
         entry = self.sessions.get(addr)
         if entry is None:
             entry = {"transport": None, "pending": [data], "timer": None}
