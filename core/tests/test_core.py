@@ -1990,6 +1990,154 @@ class Stage8Test(unittest.TestCase):
              "ts": time.time()},
             token = token)
 
+    # -- rotation ------------------------------------------------------
+
+    def root_tokens(self):
+        """The class's green root and public (yellow) root tokens,
+        created on first use: the rotation tests watch their
+        permanent bundles move between hosts."""
+        cls = type(self)
+        if not hasattr(cls, "green_tok"):
+            code, green = self.call(
+                "POST", "/admin/roots",
+                {"display_name": "S8 Green Root", "zone": "green"})
+            assert code == 201, green
+            cls.green_tok = green["links"]["subscription"] \
+                .rstrip("/").rsplit("/", 1)[-1]
+            code, pub = self.call(
+                "POST", "/admin/public-root",
+                {"display_name": "S8 Public Root"})
+            assert code == 201, pub
+            cls.public_tok = pub["links"]["subscription"] \
+                .rstrip("/").rsplit("/", 1)[-1]
+        return cls.green_tok, cls.public_tok
+
+    def bundle_hosts(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read().decode()
+        if "://" not in text:
+            # The core answers some clients with the base64 form.
+            try:
+                text = base64.b64decode(text.strip()).decode()
+            except ValueError:
+                pass
+        hosts = set()
+        for line in text.splitlines():
+            if "://" in line and "@" in line:
+                hosts.add(
+                    line.split("@", 1)[1].split(":", 1)[0])
+        return hosts
+
+    def register_v8(self, name, host, segment, role):
+        code, obj = self.call("POST", "/admin/edges", {
+            "name": name, "host": host, "vless_port": 443,
+            "hysteria2_port": 443, "tuic_port": 8443,
+            "segment": segment, "role": role})
+        self.assertIn(code, (200, 201), obj)
+        return obj["edge"]
+
+    def test_05_seeded_assignment_matches_the_env_edge(self):
+        code, obj = self.call("GET", "/admin/edges")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["assignments"]["green"], "env-edge")
+        self.assertIsNone(obj["assignments"]["yellow"])
+        seeded = [e for e in obj["edges"] if e["name"] == "env-edge"]
+        self.assertEqual(len(seeded), 1)
+        self.assertEqual(seeded[0]["host"], EDGE_HOST)
+        self.assertEqual(seeded[0]["role"], "active")
+        self.assertEqual(seeded[0]["segment"], "green")
+
+    def test_10_rotation_moves_the_segment_to_the_live_standby(self):
+        green_tok, public_tok = self.root_tokens()
+        self.heartbeat("env-edge")
+        self.register_v8("edge-spare", "spare.example.invalid",
+                         "green", "standby")
+        self.heartbeat("edge-spare")
+        self.assertEqual(self.bundle_hosts(green_tok), {EDGE_HOST})
+        for _ in range(3):
+            code, obj = self.eye("env-edge", False)
+        self.assertEqual(obj["verdict"], "blocked")
+        rotated = [e for e in self.events("edge_rotated")
+                   if e["payload"].get("segment") == "green"]
+        self.assertEqual(len(rotated), 1)
+        self.assertEqual(rotated[0]["payload"]["to_edge"],
+                         "edge-spare")
+        self.assertEqual(self.edge_view("env-edge")["role"],
+                         "burned")
+        self.assertEqual(self.edge_view("edge-spare")["role"],
+                         "active")
+        code, obj = self.call("GET", "/admin/edges")
+        self.assertEqual(obj["assignments"]["green"], "edge-spare")
+        # The permanent link now renders the standby's host...
+        self.assertEqual(self.bundle_hosts(green_tok),
+                         {"spare.example.invalid"})
+        # ...and yellow, which shares the one physical edge until
+        # it is given an edge of its own, follows it to safety.
+        self.assertEqual(self.bundle_hosts(public_tok),
+                         {"spare.example.invalid"})
+
+    def test_20_a_second_rotation_inside_the_cooldown_is_deferred(
+            self):
+        # Green now lives on edge-spare, rotated there moments ago —
+        # inside the one-hour cooldown.
+        self.heartbeat("edge-spare")
+        self.register_v8("edge-spare-2", "spare2.example.invalid",
+                         "green", "standby")
+        self.heartbeat("edge-spare-2")
+        for _ in range(3):
+            code, obj = self.eye("edge-spare", False)
+        self.assertEqual(obj["verdict"], "blocked")
+        deferred = [e for e in self.events("edge_rotation_deferred")
+                    if e["payload"].get("edge") == "edge-spare"]
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(self.edge_view("edge-spare")["role"],
+                         "active")
+        code, obj = self.call("GET", "/admin/edges")
+        self.assertEqual(obj["assignments"]["green"], "edge-spare")
+
+    def test_30_blocked_without_a_standby_is_urgent(self):
+        _, public_tok = self.root_tokens()
+        self.register_v8("edge-yellow-1", "yellow1.example.invalid",
+                         "yellow", "active")
+        self.heartbeat("edge-yellow-1")
+        self.assertEqual(self.bundle_hosts(public_tok),
+                         {"yellow1.example.invalid"})
+        for _ in range(3):
+            code, obj = self.eye("edge-yellow-1", False)
+        self.assertEqual(obj["verdict"], "blocked")
+        urgent = [e for e in self.events("edge_rotation_urgent")
+                  if e["payload"].get("edge") == "edge-yellow-1"]
+        self.assertEqual(len(urgent), 1)
+        # Nothing moved: no standby, no rotation, same bundle.
+        self.assertEqual(self.edge_view("edge-yellow-1")["role"],
+                         "active")
+        self.assertEqual(self.bundle_hosts(public_tok),
+                         {"yellow1.example.invalid"})
+
+    def test_40_setting_a_role_by_hand_moves_the_assignment(self):
+        _, public_tok = self.root_tokens()
+        spare = self.register_v8(
+            "edge-yellow-2", "yellow2.example.invalid",
+            "yellow", "standby")
+        code, obj = self.call(
+            "POST", f"/admin/edges/{spare['id']}/role",
+            {"role": "active"})
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(self.edge_view("edge-yellow-2")["role"],
+                         "active")
+        self.assertEqual(self.edge_view("edge-yellow-1")["role"],
+                         "standby")
+        self.assertEqual(self.bundle_hosts(public_tok),
+                         {"yellow2.example.invalid"})
+        # An edge with no segment cannot be made active.
+        orphan = self.register_v8(
+            "edge-orphan", "orphan.example.invalid", None, None)
+        code, obj = self.call(
+            "POST", f"/admin/edges/{orphan['id']}/role",
+            {"role": "active"})
+        self.assertEqual(code, 400, obj)
+
     def test_eye_route_answers_only_to_the_eye_token(self):
         self.heartbeat("edge-eye-auth")
         # The core's own token does not open the eye's route...
@@ -2074,7 +2222,10 @@ class Stage8Test(unittest.TestCase):
                   if e["payload"].get("edge") == "edge-watched"]
         self.assertEqual(len(silent), 1)
         # And silence alone never touches a verdict or a rotation.
-        self.assertEqual(self.events("edge_rotated"), [])
+        self.assertEqual(view["verdict"], "ok")
+        rotated = [e for e in self.events("edge_rotated")
+                   if e["payload"].get("from_edge") == "edge-watched"]
+        self.assertEqual(rotated, [])
 
     def test_admin_edges_carries_node_heartbeats(self):
         code, _ = self.call("POST", "/nodes/heartbeat",

@@ -283,6 +283,12 @@ EYE_BLOCK_SPAN_SECONDS = float(
 #: bigger story than one edge.
 EYE_SILENCE_SECONDS = float(
     os.environ.get("J4M_EYE_SILENCE_SECONDS", "900"))
+#: Rotation flap damping: at most one automatic rotation per
+#: segment inside this window. A block that flaps must not churn
+#: every user's rendered endpoint back and forth; the second
+#: crossing inside the window is deferred and audited, not acted on.
+ROTATION_COOLDOWN_SECONDS = float(
+    os.environ.get("J4M_ROTATION_COOLDOWN_SECONDS", "3600"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -416,14 +422,10 @@ class Core:
         self._door_conns = {}
         self._over_since = {}
         self._fired_at = {}
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        with self.lock:
-            self.db.executescript(SCHEMA)
-            self._migrate()
-            self.db.commit()
         # Deployment values for rendered configs, from the environment.
         # The defaults are documentation placeholders, never live values.
+        # (Built before the database opens because the stage-8 seed
+        # reads them: the env edge becomes the first assignment.)
         env = os.environ
         self.edge = EdgeEndpoint(
             host=env.get("J4M_EDGE_HOST", "edge1.example.invalid"),
@@ -492,6 +494,13 @@ class Core:
                 env.get("J4M_NODE_TUIC_PORT", str(self.edge.tuic_port))
             ),
         }
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock:
+            self.db.executescript(SCHEMA)
+            self._migrate()
+            self._seed_edge_assignments()
+            self.db.commit()
 
     def _migrate(self):
         """Bring an older database up to the current schema.
@@ -662,6 +671,27 @@ class Core:
         ):
             if col not in edge_cols:
                 self.db.execute(ddl)
+        # Rotation: an edge row becomes an endpoint the core can
+        # render from — host + the three public ports — plus the
+        # segment it serves and its role in that segment (active,
+        # standby, or burned: rotated away from, never auto-selected
+        # again), and when this edge was last rotated away from
+        # (the rotation cooldown is read off these timestamps).
+        for col, ddl in (
+            ("host", "ALTER TABLE edges ADD COLUMN host TEXT"),
+            ("vless_port", "ALTER TABLE edges ADD COLUMN"
+             " vless_port INTEGER"),
+            ("hysteria2_port", "ALTER TABLE edges ADD COLUMN"
+             " hysteria2_port INTEGER"),
+            ("tuic_port", "ALTER TABLE edges ADD COLUMN"
+             " tuic_port INTEGER"),
+            ("segment", "ALTER TABLE edges ADD COLUMN segment TEXT"),
+            ("role", "ALTER TABLE edges ADD COLUMN role TEXT"),
+            ("last_rotated_at", "ALTER TABLE edges ADD COLUMN"
+             " last_rotated_at REAL"),
+        ):
+            if col not in edge_cols:
+                self.db.execute(ddl)
 
     # -- helpers ------------------------------------------------------
     def _event(self, kind, payload):
@@ -811,14 +841,80 @@ class Core:
                 return r["ts"]
         return None
 
+    def _seed_edge_assignments(self):
+        """Stage 8's bridge from the env-configured world: the env
+        edge becomes the green segment's first assigned edge row, so
+        rendering — which from now on resolves the segment's
+        ASSIGNED edge — produces byte-identical output until a
+        rotation actually happens. Runs once: as soon as any edge
+        row carries a host, registration has taken over and the env
+        is never seeded again. Caller holds the lock (init)."""
+        row = self.db.execute(
+            "SELECT COUNT(*) AS c FROM edges WHERE host IS NOT NULL"
+        ).fetchone()
+        if row["c"]:
+            return
+        self.db.execute(
+            "INSERT INTO edges (name, status, host, vless_port,"
+            " hysteria2_port, tuic_port, segment, role)"
+            " VALUES ('env-edge', 'active', ?, ?, ?, ?, 'green',"
+            " 'active')",
+            (self.edge.host, self.edge.vless_port,
+             self.edge.hysteria2_port, self.edge.tuic_port),
+        )
+        yellow = self.edge_yellow
+        if (yellow.host, yellow.vless_port, yellow.hysteria2_port,
+                yellow.tuic_port) != (
+                self.edge.host, self.edge.vless_port,
+                self.edge.hysteria2_port, self.edge.tuic_port):
+            self.db.execute(
+                "INSERT INTO edges (name, status, host, vless_port,"
+                " hysteria2_port, tuic_port, segment, role)"
+                " VALUES ('env-edge-yellow', 'active', ?, ?, ?, ?,"
+                " 'yellow', 'active')",
+                (yellow.host, yellow.vless_port,
+                 yellow.hysteria2_port, yellow.tuic_port),
+            )
+
+    def _assigned_edge(self, segment):
+        """The edge row a segment is currently assigned to: role
+        'active', status 'active', with a host to render. Caller
+        holds the lock."""
+        row = self.db.execute(
+            "SELECT * FROM edges WHERE segment = ? AND role = 'active'"
+            " AND status = 'active' AND host IS NOT NULL"
+            " ORDER BY id LIMIT 1",
+            (segment,),
+        ).fetchone()
+        return dict(row) if row else None
+
     def _edge_for(self, segment):
-        """The client-facing edge endpoint for a zone. Green renders
-        the default edge; yellow renders its own endpoint, which —
-        field by field — falls back to the default edge until the
-        operator gives yellow an edge of its own (stage 6.5)."""
+        """The client-facing edge endpoint for a zone: the segment's
+        ASSIGNED edge (stage 8) when one is registered — its host
+        and public ports, with the TLS fields still from the env
+        endpoint, which remains the fallback when no assignment
+        exists. Yellow with no assignment of its own follows
+        GREEN's assignment, exactly as its env endpoint falls back
+        to green's (stage 6.5): the two zones share one physical
+        edge until the operator splits them, and a rotation of the
+        shared edge must carry both."""
         if segment == SEGMENT_YELLOW:
-            return self.edge_yellow
-        return self.edge
+            base = self.edge_yellow
+        else:
+            base = self.edge
+        row = self._assigned_edge(segment)
+        if row is None and segment == SEGMENT_YELLOW:
+            row = self._assigned_edge(SEGMENT_GREEN)
+        if row is None:
+            return base
+        return EdgeEndpoint(
+            host=row["host"],
+            vless_port=row["vless_port"] or base.vless_port,
+            hysteria2_port=row["hysteria2_port"] or base.hysteria2_port,
+            tuic_port=row["tuic_port"] or base.tuic_port,
+            tls_server_name=base.tls_server_name,
+            allow_insecure=base.allow_insecure,
+        )
 
     def _access_edge(self, user):
         """The endpoint one user's config points at: their segment's
@@ -1366,9 +1462,10 @@ class Core:
 
     def _evaluate_edge(self, row, t):
         """Settle one edge's verdict at time t: record the transition
-        as an audit event when the state changes, and raise the
+        as an audit event when the state changes, raise the
         eye-silence alarm (once per quiet episode) when a known eye
-        has gone quiet. Returns the fresh row. Caller holds the lock
+        has gone quiet, and — on a transition INTO blocked — attempt
+        the rotation. Returns the fresh row. Caller holds the lock
         and commits."""
         new_verdict = self._verdict_of(row, t)
         old_verdict = row.get("verdict") or "unknown"
@@ -1382,6 +1479,8 @@ class Core:
                 "from": old_verdict, "to": new_verdict,
             })
             row = {**row, "verdict": new_verdict}
+            if new_verdict == "blocked":
+                self._maybe_rotate(row, t)
         eye_ts = row.get("eye_ts")
         if (
             eye_ts is not None
@@ -1396,8 +1495,69 @@ class Core:
                 "edge": row.get("name"), "edge_id": row["id"],
                 "silent_seconds": round(t - eye_ts, 1),
             })
-            row = {**row, "eye_silence_fired": 1}
-        return row
+        fresh = self.db.execute(
+            "SELECT * FROM edges WHERE id = ?", (row["id"],)
+        ).fetchone()
+        return dict(fresh) if fresh else row
+
+    def _maybe_rotate(self, row, t):
+        """The rotation itself (stage 8), attempted the moment a
+        segment's ACTIVE edge earns a blocked verdict. The segment's
+        assignment moves to a registered standby for the same
+        segment that is itself alive (fresh pulse — rotating onto a
+        corpse is not a rescue); the blocked edge is marked burned
+        and is never auto-selected again. Rendering follows the
+        assignment, so every permanent link re-renders onto the new
+        host on its next fetch and users migrate without knowing.
+
+        Restraint, by design: with no live standby the core changes
+        nothing and raises an urgent event instead (a rotation to
+        nowhere would be worse than the block); and rotations are
+        damped to one per segment per cooldown window, recorded on
+        the rotated-away edge's last_rotated_at. Caller holds the
+        lock and commits."""
+        if row.get("role") != "active" or not row.get("segment"):
+            return
+        segment = row["segment"]
+        standby = self.db.execute(
+            "SELECT * FROM edges WHERE segment = ?"
+            " AND role = 'standby' AND status = 'active'"
+            " AND host IS NOT NULL AND last_heartbeat IS NOT NULL"
+            " AND last_heartbeat >= ? ORDER BY id LIMIT 1",
+            (segment, t - EDGE_STALE_SECONDS),
+        ).fetchone()
+        if standby is None:
+            self._event("edge_rotation_urgent", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "segment": segment, "reason": "no_live_standby",
+            })
+            return
+        last = self.db.execute(
+            "SELECT MAX(last_rotated_at) AS m FROM edges"
+            " WHERE segment = ?",
+            (segment,),
+        ).fetchone()["m"]
+        if last is not None and t - last < ROTATION_COOLDOWN_SECONDS:
+            self._event("edge_rotation_deferred", {
+                "edge": row.get("name"), "edge_id": row["id"],
+                "segment": segment, "reason": "cooldown",
+                "standby": standby["name"],
+            })
+            return
+        self.db.execute(
+            "UPDATE edges SET role = 'active' WHERE id = ?",
+            (standby["id"],),
+        )
+        self.db.execute(
+            "UPDATE edges SET role = 'burned', last_rotated_at = ?"
+            " WHERE id = ?",
+            (t, row["id"]),
+        )
+        self._event("edge_rotated", {
+            "segment": segment,
+            "from_edge": row.get("name"), "from_edge_id": row["id"],
+            "to_edge": standby["name"], "to_edge_id": standby["id"],
+        })
 
     def _edge_view(self, row, t):
         """One edge as the panel and the admin API show it: the row,
@@ -1446,9 +1606,32 @@ class Core:
                 {"name": name, "last_heartbeat": ts}
                 for name, ts in sorted(last_beat.items())
             ]
+            assignments = {}
+            for segment in SEGMENTS:
+                assigned = self._assigned_edge(segment)
+                assignments[segment] = (
+                    assigned["name"] if assigned else None)
+            recent_kinds = (
+                "edge_verdict", "edge_rotated",
+                "edge_rotation_urgent", "edge_rotation_deferred",
+                "eye_silent",
+            )
+            marks = ",".join("?" for _ in recent_kinds)
+            recent = [
+                {"ts": r["ts"], "kind": r["kind"],
+                 "payload": json.loads(r["payload"])}
+                for r in self.db.execute(
+                    f"SELECT ts, kind, payload FROM events"
+                    f" WHERE kind IN ({marks})"
+                    " ORDER BY ts DESC LIMIT 20",
+                    recent_kinds,
+                ).fetchall()
+            ]
             return 200, {
                 "edges": [self._edge_view(r, t) for r in rows],
                 "nodes": nodes,
+                "assignments": assignments,
+                "events": recent,
                 "stale_after_seconds": EDGE_STALE_SECONDS,
             }
 
@@ -1653,6 +1836,105 @@ class Core:
         )
         self._event("credentials_rotated",
                     {"user_id": user_id, "reason": reason})
+
+    def upsert_edge(self, name, host, vless_port=None,
+                    hysteria2_port=None, tuic_port=None,
+                    segment=None, role=None):
+        """Register (or update) an edge as a renderable endpoint
+        (stage 8): name, host, the three public ports, the segment
+        it serves and its role there. Naming an edge 'active' for a
+        segment demotes that segment's previous active edge to
+        standby — a segment has exactly one active edge, always."""
+        for label, port in (("vless_port", vless_port),
+                            ("hysteria2_port", hysteria2_port),
+                            ("tuic_port", tuic_port)):
+            if port is not None and (
+                    not isinstance(port, int)
+                    or isinstance(port, bool)
+                    or not 1 <= port <= 65535):
+                return 400, {"error": f"{label} must be a port number"}
+        if segment is not None and segment not in SEGMENTS:
+            return 400, {"error": "unknown segment"}
+        if role is not None and role not in (
+                "active", "standby", "burned"):
+            return 400, {"error": "unknown role"}
+        if role == "active" and not segment:
+            return 400, {
+                "error": "an active edge needs a segment"}
+        with self.lock:
+            row = self._edge_row_by_name(name)
+            created = row is None
+            if created:
+                cur = self.db.execute(
+                    "INSERT INTO edges (name, status) VALUES"
+                    " (?, 'active')",
+                    (name,),
+                )
+                edge_id = cur.lastrowid
+            else:
+                edge_id = row["id"]
+            self.db.execute(
+                "UPDATE edges SET host = ?, vless_port = ?,"
+                " hysteria2_port = ?, tuic_port = ?, segment = ?,"
+                " role = ? WHERE id = ?",
+                (host, vless_port, hysteria2_port, tuic_port,
+                 segment, role, edge_id),
+            )
+            if role == "active":
+                self.db.execute(
+                    "UPDATE edges SET role = 'standby'"
+                    " WHERE segment = ? AND role = 'active'"
+                    " AND status = 'active' AND id != ?",
+                    (segment, edge_id),
+                )
+            self._event("edge_updated", {
+                "edge_id": edge_id, "name": name,
+                "segment": segment, "role": role,
+                "created": created,
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return (201 if created else 200), {"edge": dict(row)}
+
+    def set_edge_role(self, edge_id, role):
+        """Move one edge between roles by hand (stage 8): the
+        operator's manual override of the assignment — promote a
+        standby, park an active edge, mark one burned. Making an
+        edge active demotes the segment's previous active edge to
+        standby, exactly as registration does."""
+        if role not in ("active", "standby", "burned"):
+            return 400, {"error": "unknown role"}
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such edge"}
+            if role == "active" and not row["segment"]:
+                return 400, {
+                    "error": "an active edge needs a segment"}
+            if role == "active":
+                self.db.execute(
+                    "UPDATE edges SET role = 'standby'"
+                    " WHERE segment = ? AND role = 'active'"
+                    " AND status = 'active' AND id != ?",
+                    (row["segment"], edge_id),
+                )
+            self.db.execute(
+                "UPDATE edges SET role = ? WHERE id = ?",
+                (role, edge_id),
+            )
+            self._event("edge_role_changed", {
+                "edge_id": edge_id, "name": row["name"],
+                "segment": row["segment"], "role": role,
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return 200, {"edge": dict(row)}
 
     def revoke_edge(self, edge_id):
         """Marks an edge revoked in the inventory and writes the
@@ -2279,6 +2561,23 @@ def make_handler(core, api_tokens, eye_token=None):
                 code, obj = core.create_node(name, segment_id)
                 return self._send(code, obj)
             if path == "/admin/edges":
+                if "name" in body:
+                    # Stage 8: register/update a renderable edge.
+                    name = body.get("name")
+                    host = body.get("host")
+                    if not isinstance(name, str) or not name \
+                            or not isinstance(host, str) or not host:
+                        return self._send(
+                            400, {"error": "name and host required"})
+                    code, obj = core.upsert_edge(
+                        name, host,
+                        vless_port=body.get("vless_port"),
+                        hysteria2_port=body.get("hysteria2_port"),
+                        tuic_port=body.get("tuic_port"),
+                        segment=body.get("segment"),
+                        role=body.get("role"),
+                    )
+                    return self._send(code, obj)
                 node_id = body.get("node_id")
                 address = body.get("address")
                 if not isinstance(node_id, int) or not address:
@@ -2286,6 +2585,18 @@ def make_handler(core, api_tokens, eye_token=None):
                         400, {"error": "node_id and address required"}
                     )
                 code, obj = core.register_edge(node_id, address)
+                return self._send(code, obj)
+            if len(parts) == 4 and parts[:2] == ["admin", "edges"] \
+                    and parts[3] == "role":
+                try:
+                    edge_id = int(parts[2])
+                except ValueError:
+                    return self._send(404, {"error": "no such edge"})
+                role = body.get("role")
+                if not isinstance(role, str):
+                    return self._send(
+                        400, {"error": "role required"})
+                code, obj = core.set_edge_role(edge_id, role)
                 return self._send(code, obj)
             if path == "/edges/stats":
                 edge = body.get("edge")
