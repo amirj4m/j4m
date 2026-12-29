@@ -364,9 +364,12 @@ class Core:
         self._updates = {}
         # Concurrency counting (in-memory; see the counting section):
         # door -> [(real source ip, ts)]; user id -> first-seen-
-        # over-ceiling ts.
+        # over-ceiling ts in the current crossing; user id -> when
+        # their last breach fired (a new strike must wait until the
+        # data that caused the previous one has left the window).
         self._door_conns = {}
         self._over_since = {}
+        self._fired_at = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -1563,7 +1566,18 @@ class Core:
             since = self._over_since.setdefault(user_id, t)
             if t - since < BREACH_GRACE_SECONDS:
                 continue
+            # Strikes are separated by the window: the reports that
+            # caused the last strike keep arriving for a while, and
+            # they must not fire the next one. A new strike needs a
+            # crossing that is still there after the old data has
+            # aged out — continuous sharing therefore escalates
+            # strike by strike (rotation, rotation, revocation)
+            # instead of machine-gunning to revocation in a minute.
+            fired = self._fired_at.get(user_id)
+            if fired is not None and t - fired < STATS_WINDOW_SECONDS:
+                continue
             self._over_since.pop(user_id, None)
+            self._fired_at[user_id] = t
             self.rotate_credentials(user_id, "concurrent_ceiling")
             self._event("concurrent_breach", {
                 "user_id": user_id,
