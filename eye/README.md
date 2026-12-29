@@ -9,9 +9,11 @@ to our collector. It routes nobody's traffic; it only looks.
 
 `com.j4m.eye`, launcher label «بررسی اتصال». One activity, one
 foreground service, one boot receiver; framework APIs only, no
-libraries. The owner installs the APK, opens it once, taps «شروع
-بررسی», taps Allow on the battery question, and never touches it
-again. Every five minutes the service:
+libraries. The owner installs the APK, opens it once, fetches the
+eye token from the bot («توکن اپ چشم», registered users only) and
+pastes it in, taps «شروع بررسی», taps Allow on the battery
+question, and never touches it again. Every five minutes the
+service:
 
 1. asks the core — through an edge's port-80 relay, never at the
    core's own address — for the current probe list
@@ -36,20 +38,41 @@ platform 34 + build-tools 34.0.0 under `~/workspace/toolchain`
 (override with `J4M_TOOLCHAIN`), and a local `build-secrets.env`
 (gitignored, mode 600):
 
-- `EYE_TOKEN` — the core's `J4M_CORE_EYE_TOKEN`, read from the
-  core's own env file on its server, carried file-to-file;
 - `BOOTSTRAP_EDGES` — `name@host:tcp:http` pairs, comma-joined:
   the two edges the app starts with before its first fetch;
 - `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS` — the
   dedicated release keystore, which lives outside this repo.
 
-## The accepted v1 risk, stated plainly
+No token enters the build. Since the public release (v1.2) the
+APK is published on this repo's GitHub Releases page, and a token
+compiled into a published file would be a published token. The
+app ships tokenless; the token reaches a phone exactly once, by
+hand: the bot hands it to a registered user, who pastes it into
+the app, which keeps it in its private preferences.
 
-The eye token is compiled into the distributed APK. Anyone who
-extracts it can lie to the collector about reachability. That is
-accepted for v1 because the verdict machine never trusts the eye
-alone: a "blocked" verdict also needs the edge's own heartbeat to
-agree the edge is alive, and the token can be rotated (new token
-in the core's env, rebuild, redistribute) the day it is suspected.
-What the token must never do is appear in this repo, in logs, or
-in chat — it travels server → build file → APK, and nowhere else.
+## Self-update (v1.2)
+
+The newest version always lives at the same two public
+addresses — `releases/latest/download/eye-version.json` (a tiny
+file carrying the latest version code) and
+`releases/latest/download/j4m-eye.apk` (the APK asset, always
+under that exact name). Opening the app checks the version file;
+the «به‌روزرسانی» button downloads the APK and stages it
+through the platform installer. Android shows its own install
+confirmation — for a sideloaded app that one tap is the
+platform's rule — and because every release is signed with the
+same release key, it installs over the running version. Nobody
+has to be sent a file ever again.
+
+## The token risk, restated for the public build
+
+The token no longer travels inside the APK at all. It exists in
+the core's env, in the bot's one-tap handout to registered users,
+and in each eye phone's private app storage. Anyone who obtains
+it can lie to the collector about reachability — the standing
+mitigation is unchanged: the verdict machine never trusts the
+eye alone (a "blocked" verdict also needs the edge's own
+heartbeat to agree the edge is alive), and the token can be
+rotated in the core's env the day it is suspected; every eye
+then pastes the new one once. What the token must never do is
+appear in this repo, in logs, or in a release asset.

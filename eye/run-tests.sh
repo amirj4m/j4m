@@ -16,5 +16,7 @@ javac -encoding UTF-8 -d tests/build \
     src/com/j4m/eye/EyeProbe.java \
     src/com/j4m/eye/EyeCycle.java \
     src/com/j4m/eye/EyeIdentity.java \
+    src/com/j4m/eye/EyeToken.java \
+    src/com/j4m/eye/EyeUpdate.java \
     tests/EyeSelfTest.java
 java -cp tests/build com.j4m.eye.EyeSelfTest

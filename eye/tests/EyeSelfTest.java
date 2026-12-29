@@ -150,6 +150,101 @@ public final class EyeSelfTest {
             server.stop(0);
         }
 
+        // -- the token: validated, pasted once, then carried --------
+        // The public build ships tokenless (v1.2): the owner pastes
+        // the token from the bot into the app once and the app
+        // stores it. The store here is a plain map standing in for
+        // the app's preferences; the flow is the app's flow —
+        // clean the paste, keep the cleaned value, hand exactly
+        // that value to the cycle.
+        Map<String, String> prefs = new HashMap<>();
+        check(EyeToken.clean("  pasted-token-0123456789  ")
+                        .equals("pasted-token-0123456789"),
+                "token paste is trimmed and kept");
+        check(EyeToken.clean("too short") == null
+                        && EyeToken.clean("has space inside it........")
+                                == null
+                        && EyeToken.clean(null) == null
+                        && EyeToken.clean("") == null,
+                "token rejects junk pastes");
+        prefs.put("eye_token",
+                EyeToken.clean("  pasted-token-0123456789  "));
+        String storedToken = prefs.get("eye_token");
+        check(EyeToken.isValid(storedToken),
+                "stored token reads back valid");
+
+        // -- the cycle runs under the stored token ------------------
+        // The fake core now also records the Authorization header:
+        // the report (and the edge-list fetch) must carry the
+        // stored token as their bearer, or the core would refuse
+        // them and the eye would be silent again.
+        final List<String> authHeaders =
+                Collections.synchronizedList(new ArrayList<String>());
+        HttpServer authServer = HttpServer.create(
+                new InetSocketAddress("127.0.0.1", 0), 0);
+        final int authPort = authServer.getAddress().getPort();
+        authServer.createContext("/eye/edges", exchange -> {
+            authHeaders.add(
+                    exchange.getRequestHeaders()
+                            .getFirst("Authorization"));
+            String body = "{\"edges\": [{\"name\": \"loop-b\","
+                    + " \"host\": \"127.0.0.1\", \"tcp_port\": "
+                    + authPort + ", \"http_port\": " + authPort
+                    + "}]}";
+            respond(exchange, body);
+        });
+        authServer.createContext("/eye/report", exchange -> {
+            authHeaders.add(
+                    exchange.getRequestHeaders()
+                            .getFirst("Authorization"));
+            readBody(exchange);
+            respond(exchange, "{}");
+        });
+        authServer.start();
+        try {
+            List<EyeProbe.Edge> boot = EyeProbe.parseSpec(
+                    "loop-b@127.0.0.1:443:" + authPort);
+            EyeCycle.Outcome oc = EyeCycle.run(boot, storedToken,
+                    idA, new ArrayList<EyeProbe.Result>(),
+                    new MapStore());
+            check(oc.delivered == 1,
+                    "token flow: cycle delivers under the stored token");
+            check(authHeaders.size() >= 2
+                            && authHeaders.stream().allMatch(
+                                    h -> ("Bearer " + storedToken)
+                                            .equals(h)),
+                    "token flow: every core call carries the stored"
+                            + " token as its bearer");
+        } finally {
+            authServer.stop(0);
+        }
+
+        // -- self-update: the version file decides ------------------
+        check(EyeUpdate.parseLatestVersionCode(
+                        "{\"version_code\": 3,"
+                                + " \"version_name\": \"1.2\"}") == 3,
+                "update check parses the version file");
+        check(EyeUpdate.parseLatestVersionCode(
+                        "{ \"version_code\" :  12 }") == 12,
+                "update check tolerates spacing");
+        check(EyeUpdate.parseLatestVersionCode("not json") == -1
+                        && EyeUpdate.parseLatestVersionCode("{}")
+                                == -1
+                        && EyeUpdate.parseLatestVersionCode(null)
+                                == -1,
+                "update check reads garbage as no-news");
+        check(EyeUpdate.isNewer(3, 2)
+                        && !EyeUpdate.isNewer(3, 3)
+                        && !EyeUpdate.isNewer(2, 3)
+                        && !EyeUpdate.isNewer(-1, 3),
+                "update check: newer means strictly greater");
+        check(EyeUpdate.VERSION_URL.endsWith(
+                        "/releases/latest/download/eye-version.json")
+                        && EyeUpdate.APK_URL.endsWith(
+                                "/releases/latest/download/"
+                                        + "j4m-eye.apk"),
+                "update addresses are the stable latest spellings");
+
         // -- a dead relay: honest outcome, nothing thrown -----------
         List<EyeProbe.Edge> dead = EyeProbe.parseSpec(
                 "dead-1@127.0.0.1:443:1");

@@ -150,10 +150,38 @@ public final class EyeService extends Service {
         };
     }
 
+    /**
+     * The token this install works under: pasted once by the
+     * owner (fetched from the bot), stored in the app's private
+     * preferences, never compiled in — the public build ships
+     * tokenless (see EyeToken). Null until it exists.
+     */
+    private String token() {
+        String t = prefs().getString(MainActivity.KEY_TOKEN, null);
+        return EyeToken.isValid(t) ? t : null;
+    }
+
     private void runCycle() {
+        String token = token();
+        if (token == null) {
+            // No token yet: there is nothing this cycle may say
+            // and nowhere it may say it. The outcome still records
+            // WHY it was quiet, so the screen never claims health
+            // it does not have (the v1.0 lesson, applied to the
+            // tokenless build).
+            try {
+                store().saveLastOutcome(EyeCycle.Outcome.failed(
+                        System.currentTimeMillis(), "MissingToken",
+                        0).toStoreString());
+            } catch (RuntimeException ignored) {
+                // The activity's own token check covers this case
+                // even if the record itself cannot be written.
+            }
+            return;
+        }
         try {
             EyeCycle.Outcome outcome = EyeCycle.run(
-                    edges, BuildConfig.EYE_TOKEN, eyeId(),
+                    edges, token, eyeId(),
                     pending, store());
             edges = outcome.edgesUsed;
         } catch (RuntimeException e) {
