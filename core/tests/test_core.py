@@ -2357,5 +2357,231 @@ class Stage8Test(unittest.TestCase):
         self.assertIsNotNone(nodes["node-1"]["last_heartbeat"])
 
 
+class SuspicionFlagMigrationTest(unittest.TestCase):
+    """Stage 9 (pulled forward): the flag columns land on an
+    old-schema database through the migration guards, and every
+    existing row keeps its data and starts unflagged."""
+
+    def test_migration_adds_flag_columns_without_touching_data(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "core"))
+        import j4m_core
+
+        tmp = tempfile.TemporaryDirectory()
+        path = os.path.join(tmp.name, "legacy.db")
+        try:
+            db = sqlite3.connect(path)
+            db.executescript(Stage66MigrationTest.LEGACY_USERS)
+            db.execute(
+                "INSERT INTO users (id, parent_id, display_name,"
+                " status, created_at) VALUES"
+                " (1, NULL, 'Legacy One', 'active', 1.0)")
+            db.commit()
+            db.close()
+            core = j4m_core.Core(path)
+            one = core._user_dict(1)
+            self.assertEqual(one["display_name"], "Legacy One")
+            self.assertEqual(one["status"], "active")
+            self.assertEqual(one["flagged"], 0)
+            self.assertIsNone(one["flag_reason"])
+            self.assertIsNone(one["flagged_at"])
+            # And a restart does not disturb the new columns.
+            core2 = j4m_core.Core(path)
+            self.assertEqual(core2._user_dict(1)["flagged"], 0)
+        finally:
+            tmp.cleanup()
+
+
+class SuspicionFlagTest(unittest.TestCase):
+    """Stage 9 (pulled forward): the suspicion flag — set it with a
+    reason, see it in the panel's user list with its signal summary,
+    clear it, and prove the flag never touched the user's access.
+    Boots its own core with a panel token, like Stage7AdminTest."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
+            J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call_as(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def panel(self, method, path, body=None):
+        return self.call_as(PANEL_TOKEN, method, path, body)
+
+    def fetch_sub(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def _events_of(self, kind, user_id):
+        code, obj = self.panel("GET", "/events")
+        self.assertEqual(code, 200, obj)
+        return [
+            e for e in obj["events"]
+            if e["kind"] == kind
+            and e["payload"].get("user_id") == user_id
+        ]
+
+    def test_flag_sets_fields_and_writes_the_event(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Watched Root"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        code, obj = self.panel(
+            "POST", f"/admin/users/{user_id}/flag",
+            {"reason": "reset right after the segment burned"})
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["flagged"], 1)
+        self.assertEqual(obj["user"]["flag_reason"],
+                         "reset right after the segment burned")
+        self.assertIsNotNone(obj["user"]["flagged_at"])
+        # The panel's list carries the flag fields and the signals.
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"] if u["id"] == user_id]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["flagged"], 1)
+        self.assertEqual(mine[0]["flag_reason"],
+                         "reset right after the segment burned")
+        self.assertEqual(mine[0]["signals"]["children"], 0)
+        self.assertEqual(mine[0]["signals"]["resets"], 0)
+        self.assertEqual(mine[0]["signals"]["strikes"], 0)
+        self.assertIsNone(mine[0]["signals"]["last_activity"])
+        events = self._events_of("user_flagged", user_id)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["reason"],
+                         "reset right after the segment burned")
+
+    def test_unflag_clears_fields_and_writes_the_event(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Cleared Root"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        code, _ = self.panel("POST", f"/admin/users/{user_id}/flag",
+                             {"reason": "worth a look"})
+        self.assertEqual(code, 200)
+        code, obj = self.panel("POST",
+                               f"/admin/users/{user_id}/unflag")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["flagged"], 0)
+        self.assertIsNone(obj["user"]["flag_reason"])
+        self.assertIsNone(obj["user"]["flagged_at"])
+        self.assertEqual(
+            len(self._events_of("user_flagged", user_id)), 1)
+        self.assertEqual(
+            len(self._events_of("user_unflagged", user_id)), 1)
+        # Unflagging a ghost is a 404, not a crash.
+        code, _ = self.panel("POST", "/admin/users/9999/unflag")
+        self.assertEqual(code, 404)
+
+    def test_flag_without_a_reason_is_refused(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Reasonless Root"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        for body in ({}, {"reason": ""}, {"reason": "   "},
+                     {"reason": 42}):
+            code, obj = self.panel(
+                "POST", f"/admin/users/{user_id}/flag", body)
+            self.assertEqual(code, 400, (body, obj))
+        code, obj = self.panel("GET", "/admin/users")
+        mine = [u for u in obj["users"] if u["id"] == user_id]
+        self.assertEqual(mine[0]["flagged"], 0)
+        self.assertEqual(self._events_of("user_flagged", user_id), [])
+        # Flagging a ghost is a 404, not a crash.
+        code, _ = self.panel("POST", "/admin/users/9999/flag",
+                             {"reason": "ghost"})
+        self.assertEqual(code, 404)
+
+    def test_a_flagged_user_works_exactly_as_before(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Flagged Root"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        sub_token = root["links"]["subscription"]
+        invite_token = root["links"]["invite"]
+        code, _ = self.fetch_sub(sub_token)
+        self.assertEqual(code, 200)
+        code, obj = self.panel("POST", f"/admin/users/{user_id}/flag",
+                               {"reason": "watching, not touching"})
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["status"], "active")
+        # The subscription still renders…
+        code, body = self.fetch_sub(sub_token)
+        self.assertEqual(code, 200)
+        self.assertTrue(body)
+        # …and the invite still registers a child under the
+        # flagged user, who shows up in the parent's signals.
+        code, obj = self.call_as(
+            BOT_TOKEN, "POST", "/telegram/register",
+            {"invite_token": invite_token, "telegram_id": 777001,
+             "display_name": "Child Of Flagged"})
+        self.assertEqual(code, 201, obj)
+        code, obj = self.panel("GET", "/admin/users")
+        mine = [u for u in obj["users"] if u["id"] == user_id]
+        self.assertEqual(mine[0]["signals"]["children"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
