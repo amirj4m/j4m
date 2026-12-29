@@ -27,6 +27,12 @@ Issuance law (from the design, not negotiable in code):
     config is for one person's own devices, under a simultaneous-use
     ceiling; breaching the ceiling revokes that config. Sharing the
     INVITE link is unlimited and never punished.
+  * Every entrant is introduced to the official channel
+    (https://t.me/j4mProtocol): the registration success and a
+    returning user's /start carry a short block with a join
+    button, and the main menu keeps a channel button — so nobody
+    loses the one place news and fake-version warnings live. An
+    introduction, never a gate: there is no join check anywhere.
   * Resets (subscription and invite) ask for confirmation, call the
     core (which enforces the cooldown and logs the event), and the
     cooldown is surfaced to the user in Persian.
@@ -109,6 +115,19 @@ WELCOME_TEXT = "خوش آمدی! 🌿\n✅ کانفیگت ساخته شد\n👇 
 
 MENU_TEXT = "👇 منوی تو:"
 
+# The official channel (Amir's ruling, 29 Dec 2026): every entrant
+# is introduced to it — news, fake-version warnings and notices
+# live there and nowhere else, exactly what the channel itself
+# posts about. An introduction, never a gate: no join check, no
+# locked feature; the user is simply shown the door.
+CHANNEL_URL = "https://t.me/j4mProtocol"
+
+CHANNEL_TEXT = (
+    "📢 کانال رسمی J4M\n"
+    "📰 خبرها، هشدار نسخه‌های جعلی و اطلاعیه‌ها فقط اینجاست\n"
+    "✅ برای اینکه از قافله جا نمونی، عضو شو"
+)
+
 ASK_RESET_SUB_TEXT = (
     "🔄 ریست کانفیگ\n"
     "⚠️ لینک فعلیت همین حالا می‌میره\n"
@@ -186,6 +205,15 @@ def menu_keyboard():
                     "callback_data": "reset_invite",
                 }
             ],
+            [{"text": "📢 کانال رسمی J4M", "url": CHANNEL_URL}],
+        ]
+    }
+
+
+def channel_keyboard():
+    return {
+        "inline_keyboard": [
+            [{"text": "عضویت در کانال", "url": CHANNEL_URL}]
         ]
     }
 
@@ -342,6 +370,12 @@ class Bot:
     def _send_menu(self, chat_id):
         self.tg.send_message(chat_id, MENU_TEXT, menu_keyboard())
 
+    def _send_channel_intro(self, chat_id):
+        # The channel introduction: a short block and a join
+        # button. Sent once per arrival — at registration and on a
+        # returning user's /start — never as a gate.
+        self.tg.send_message(chat_id, CHANNEL_TEXT, channel_keyboard())
+
     def _send_question(self, chat_id):
         # The front-door question (stage 6.5): referred, or walk-in?
         self.tg.send_message(chat_id, QUESTION_TEXT, question_keyboard())
@@ -408,7 +442,9 @@ class Bot:
         )
         state = self._state(telegram_id)
         if state is not None:
-            # Already bound: the menu, whatever the payload says.
+            # Already bound: the channel introduction rides along
+            # once, then the menu, whatever the payload says.
+            self._send_channel_intro(chat_id)
             return self._send_menu(chat_id)
         if not payload:
             # No invite in hand: ask the question (stage 6.5). The
@@ -420,6 +456,7 @@ class Bot:
         if code == 201:
             self.tg.send_message(chat_id, WARNING_TEXT)
             self.tg.send_message(chat_id, WELCOME_TEXT)
+            self._send_channel_intro(chat_id)
             return self._send_menu(chat_id)
         if code == 409:
             # Bound between our state check and the register call.
@@ -439,6 +476,7 @@ class Bot:
                 chat_id, WARNING_TEXT + "\n\n" + YELLOW_EXTRA_LINE
             )
             self.tg.send_message(chat_id, WELCOME_TEXT)
+            self._send_channel_intro(chat_id)
             return self._send_menu(chat_id)
         if code == 409:
             # Bound between the question and the tap.
