@@ -2224,6 +2224,63 @@ class Stage8Test(unittest.TestCase):
         code, obj = self.eye("edge-never-heard-of", False)
         self.assertEqual(code, 404, obj)
 
+    def eye_edges(self, token = EYE_TOKEN):
+        return self.call("GET", "/eye/edges", token = token)
+
+    def test_eye_edges_lists_probeable_edges_only(self):
+        self.register_v8("eye-list-a", "lista.example.invalid",
+                         "green", "standby")
+        self.register_v8("eye-list-b", "listb.example.invalid",
+                         None, None)
+        # A heartbeat alone gives an edge no public face: it is
+        # witnessed liveness, not a probe target, until registration
+        # gives it a host.
+        self.heartbeat("eye-list-ghost")
+        code, obj = self.eye_edges()
+        self.assertEqual(code, 200, obj)
+        by_name = {e["name"]: e for e in obj["edges"]}
+        self.assertEqual(by_name["eye-list-a"], {
+            "name": "eye-list-a", "host": "lista.example.invalid",
+            "tcp_port": 443, "http_port": 80})
+        self.assertEqual(by_name["eye-list-b"]["host"],
+                         "listb.example.invalid")
+        self.assertNotIn("eye-list-ghost", by_name)
+        # Burned is gone for good: it drops off the probe list.
+        code, obj = self.call("GET", "/admin/edges")
+        a_id = [e for e in obj["edges"]
+                if e["name"] == "eye-list-a"][0]["id"]
+        code, obj = self.call("POST", f"/admin/edges/{a_id}/role",
+                              {"role": "burned"})
+        self.assertEqual(code, 200, obj)
+        code, obj = self.eye_edges()
+        by_name = {e["name"]: e for e in obj["edges"]}
+        self.assertNotIn("eye-list-a", by_name)
+        self.assertIn("eye-list-b", by_name)
+        # And a revoked edge leaves the list too.
+        code, obj = self.call("GET", "/admin/edges")
+        b_id = [e for e in obj["edges"]
+                if e["name"] == "eye-list-b"][0]["id"]
+        code, obj = self.call("POST", f"/admin/edges/{b_id}/revoke")
+        self.assertEqual(code, 200, obj)
+        code, obj = self.eye_edges()
+        self.assertNotIn("eye-list-b",
+                         {e["name"] for e in obj["edges"]})
+
+    def test_eye_edges_answers_only_to_the_eye_token(self):
+        # The core's own token does not open the eye's list...
+        code, _ = self.eye_edges(token = TEST_TOKEN)
+        self.assertEqual(code, 401)
+        # ...no token does not...
+        code, _ = self.eye_edges(token = None)
+        self.assertEqual(code, 401)
+        # ...a wrong eye token does not...
+        code, _ = self.eye_edges(token = "eye-wrong")
+        self.assertEqual(code, 401)
+        # ...the eye token does.
+        code, obj = self.eye_edges()
+        self.assertEqual(code, 200, obj)
+        self.assertIn("edges", obj)
+
     def test_eye_failures_walk_suspect_then_blocked_then_ok(self):
         self.heartbeat("edge-eye")
         code, obj = self.eye("edge-eye", False)

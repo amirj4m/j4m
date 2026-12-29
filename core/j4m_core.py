@@ -21,10 +21,11 @@ Environment:
                      edges for their stats reports (concurrency
                      counting); one fleet credential in v1
     J4M_CORE_EYE_TOKEN   optional dedicated bearer token for the Iran
-                     eye's reports (stage 8). It authorises exactly
-                     one route, POST /eye/report, and nothing else:
-                     the eye is a phone in someone else's pocket, so
-                     its credential buys the least the system can sell
+                     eye (stage 8). It authorises exactly the eye's
+                     two routes, POST /eye/report and GET /eye/edges,
+                     and nothing else: the eye is a phone in someone
+                     else's pocket, so its credential buys the least
+                     the system can sell
     J4M_DOOR_BASE_PORT / J4M_DOOR_BLOCKS  the per-user door range on
                      the edge (default: 300 blocks from 20000)
     J4M_MAX_DISTINCT_IPS  the concurrency ceiling: distinct source
@@ -141,6 +142,12 @@ Detection and rotation routes (stage 8):
                             "latency_ms": ..., "ts": ...} — the Iran
                             eye's reachability verdict on one edge.
                             Authorised by J4M_CORE_EYE_TOKEN only.
+    GET  /eye/edges         the eye's probe list: every registered,
+                            unburned edge as {name, host, tcp_port,
+                            http_port}. The eye fetches it through
+                            an edge's port-80 relay, so it never
+                            learns this core's own address. Same
+                            credential as /eye/report.
     GET  /admin/edges       every edge with its liveness, eye state,
                             verdict and role, the per-segment active
                             assignment, and node last-heartbeats.
@@ -1449,6 +1456,31 @@ class Core:
             return 200, {"ok": True, "edge": row["name"],
                          "verdict": row["verdict"]}
 
+    def eye_edges(self):
+        """The eye's probe list (stage 8, پایه ۲): every registered
+        edge the eye should witness, as bare endpoints — name, host,
+        the public TCP port to knock on (the edge's VLESS port) and
+        the HTTP relay port (80, where the edge fronts this core).
+        An edge enters the list by being registered with a host and
+        leaves it by being burned or revoked: a burned edge is gone
+        for good, and asking the eye to keep knocking on it would
+        only witness a corpse. A bare heartbeat row (no host yet)
+        has no public face to probe and stays off the list until
+        registration gives it one. The list carries no secrets and
+        no core address: the eye reaches this core only through an
+        edge's relay, never directly."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT name, host, vless_port FROM edges"
+                " WHERE host IS NOT NULL AND status = 'active'"
+                " AND (role IS NULL OR role != 'burned')"
+                " ORDER BY id"
+            ).fetchall()
+            return 200, {"edges": [
+                {"name": r["name"], "host": r["host"],
+                 "tcp_port": r["vless_port"] or 443, "http_port": 80}
+                for r in rows]}
+
     def _verdict_of(self, row, t):
         """The state machine's current read of one edge (stage 8).
         Caller holds the lock. States:
@@ -2324,8 +2356,9 @@ def make_handler(core, api_tokens, eye_token=None):
         api_tokens = {api_tokens}
     bearer_values = {f"Bearer {t}" for t in api_tokens if t}
     # The eye's credential stands apart from the API tokens: it
-    # authorises POST /eye/report and nothing else, and no API token
-    # authorises that route. The eye is a phone in someone else's
+    # authorises the eye's two routes (POST /eye/report and
+    # GET /eye/edges) and nothing else, and no API token authorises
+    # those routes. The eye is a phone in someone else's
     # pocket; its compromise must buy an attacker exactly one thing —
     # lying about reachability — and even that only feeds a verdict
     # that also needs the edge's own pulse to agree.
@@ -2406,6 +2439,16 @@ def make_handler(core, api_tokens, eye_token=None):
                         },
                     )
                 return self._send(404, {"error": "not found"})
+            if parsed.path == "/eye/edges":
+                # The eye's second route, on the eye's credential
+                # alone, answered before the general API check: the
+                # eye token is not an API token and must not become
+                # one by accident.
+                if not eye_bearer or \
+                        self.headers.get("Authorization") != eye_bearer:
+                    return self._send(401, {"error": "unauthorized"})
+                code, obj = core.eye_edges()
+                return self._send(code, obj)
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
             if parts == ["events"]:
