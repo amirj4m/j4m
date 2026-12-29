@@ -58,6 +58,16 @@ Telegram-facing routes (stage 5; used only by the bot):
                             spells the same subscription URL on each
                             edge's address, so an update never has
                             to travel the one dead path again.
+    GET  /telegram/users/{telegram_id}/eye-token — the Iran eye's
+                            shared token, handed to a BOUND user only
+                            (404 when unbound, like every telegram
+                            route). The public eye build ships with
+                            no token inside it; its owner fetches the
+                            token here, through the bot, and pastes it
+                            into the app once (stage 9, public eye
+                            release). The token itself stays what it
+                            was: a credential for the eye's two routes
+                            and nothing else.
 
 Two zones (stage 6.5; design §۴.۱۳ — the owner's decision of
 28 Dec 2026): every user carries a segment label, "green" or
@@ -3107,6 +3117,32 @@ def make_handler(core, api_tokens, eye_token=None):
             ):
                 code, obj = core.telegram_delivery(int(parts[2]))
                 return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "telegram"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+                and parts[3] == "eye-token"
+            ):
+                # The eye-token handout (stage 9, public eye
+                # release). The public app ships tokenless — a
+                # token printed inside a published APK would be a
+                # published token — so its owner fetches it here,
+                # through the bot, and pastes it into the app once.
+                # Bound users only: binding is checked through the
+                # same state route every telegram path uses, and an
+                # unbound account gets the same 404 a stranger gets
+                # everywhere else. The value handed over is the
+                # handler's own eye credential; the core stores
+                # nothing new and learns nothing new.
+                code, obj = core.telegram_state(int(parts[2]))
+                if code != 200:
+                    return self._send(code, obj)
+                if not eye_token:
+                    return self._send(
+                        503, {"error": "eye token not configured"}
+                    )
+                return self._send(200, {"eye_token": eye_token})
             if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
                 code, obj = core.get_user(int(parts[1]))
                 return self._send(code, obj)
