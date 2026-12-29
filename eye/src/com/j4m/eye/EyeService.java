@@ -20,20 +20,28 @@ import java.util.concurrent.TimeUnit;
 /**
  * The checker itself: a foreground service (Android insists a
  * long-lived checker be visible, hence the small permanent
- * notification) that wakes every five minutes and runs one cycle —
- * refresh the probe list through whichever relay answers, knock on
- * every edge, hand the results to the core through the first relay
- * that takes them. Results that cannot be delivered wait in
- * {@code pending} for the next cycle; nothing is ever reported
- * anywhere else, and the core's own address is never stored here —
- * only edge addresses, which are public by design.
+ * notification) that runs one EyeCycle immediately on start and
+ * then every five minutes — refresh the probe list through
+ * whichever relay answers, knock on every edge, hand the results
+ * to the core through the first relay that takes them. Results
+ * that cannot be delivered wait in {@code pending} for the next
+ * cycle; nothing is ever reported anywhere else, and the core's
+ * own address is never stored here — only edge addresses, which
+ * are public by design.
+ *
+ * The service is a thin shell: the cycle itself is EyeCycle (pure
+ * Java, JVM-tested), this class owns the Android pieces — the
+ * notification, the scheduler, the persisted state (edge list,
+ * this install's eye ID, and the last cycle's honest outcome,
+ * which is what the activity shows its owner).
  */
 public final class EyeService extends Service {
 
     private static final String CHANNEL_ID = "eye-status";
     private static final int NOTIFICATION_ID = 1;
     private static final String KEY_EDGES_SPEC = "edges_spec";
-    private static final long CYCLE_MINUTES = 5;
+    static final String KEY_EYE_ID = "eye_id";
+    static final String KEY_LAST_OUTCOME = "last_outcome";
 
     private ScheduledExecutorService scheduler;
     private List<EyeProbe.Edge> edges = new ArrayList<>();
@@ -43,6 +51,7 @@ public final class EyeService extends Service {
     public void onCreate() {
         super.onCreate();
         edges = loadEdges();
+        eyeId();
         startInForeground();
         scheduler = Executors.newSingleThreadScheduledExecutor();
         scheduler.scheduleWithFixedDelay(new Runnable() {
@@ -50,7 +59,8 @@ public final class EyeService extends Service {
             public void run() {
                 runCycle();
             }
-        }, 0, CYCLE_MINUTES, TimeUnit.MINUTES);
+        }, EyeCycle.INITIAL_DELAY_SECONDS, EyeCycle.PERIOD_SECONDS,
+                TimeUnit.SECONDS);
     }
 
     @Override
@@ -101,6 +111,18 @@ public final class EyeService extends Service {
                 Context.MODE_PRIVATE);
     }
 
+    /** This install's eye ID: minted once, then kept for the
+     * life of the install, so the core always knows which phone
+     * a report came from and no two phones share a witness row. */
+    private String eyeId() {
+        String id = prefs().getString(KEY_EYE_ID, null);
+        if (!EyeIdentity.isValid(id)) {
+            id = EyeIdentity.generate();
+            prefs().edit().putString(KEY_EYE_ID, id).apply();
+        }
+        return id;
+    }
+
     /** The working list: the last one the core gave us, else the
      * build-time bootstrap. */
     private List<EyeProbe.Edge> loadEdges() {
@@ -112,30 +134,45 @@ public final class EyeService extends Service {
         return EyeProbe.parseSpec(BuildConfig.BOOTSTRAP_SPEC);
     }
 
+    private EyeCycle.Store store() {
+        return new EyeCycle.Store() {
+            @Override
+            public void saveEdgesSpec(String spec) {
+                prefs().edit().putString(KEY_EDGES_SPEC, spec)
+                        .apply();
+            }
+
+            @Override
+            public void saveLastOutcome(String stored) {
+                prefs().edit().putString(KEY_LAST_OUTCOME, stored)
+                        .apply();
+            }
+        };
+    }
+
     private void runCycle() {
         try {
-            List<EyeProbe.Edge> fetched =
-                    EyeProbe.fetchEdges(edges, BuildConfig.EYE_TOKEN);
-            if (fetched != null && !fetched.isEmpty()) {
-                edges = fetched;
-                prefs().edit().putString(KEY_EDGES_SPEC,
-                        EyeProbe.formatSpec(fetched)).apply();
+            EyeCycle.Outcome outcome = EyeCycle.run(
+                    edges, BuildConfig.EYE_TOKEN, eyeId(),
+                    pending, store());
+            edges = outcome.edgesUsed;
+        } catch (RuntimeException e) {
+            // A bad cycle is no longer a silent cycle: its failure
+            // is the outcome the owner sees, and the next cycle
+            // still runs on schedule.
+            try {
+                int waiting;
+                synchronized (pending) {
+                    waiting = pending.size();
+                }
+                store().saveLastOutcome(EyeCycle.Outcome.failed(
+                        System.currentTimeMillis(),
+                        e.getClass().getSimpleName(),
+                        waiting).toStoreString());
+            } catch (RuntimeException ignored) {
+                // Nothing left to record with; the next cycle is
+                // five minutes away either way.
             }
-            List<EyeProbe.Result> fresh = new ArrayList<>();
-            for (EyeProbe.Edge edge : edges) {
-                fresh.add(EyeProbe.probe(edge));
-            }
-            synchronized (pending) {
-                pending.addAll(fresh);
-                List<EyeProbe.Result> delivered = EyeProbe.reportAll(
-                        edges, BuildConfig.EYE_TOKEN,
-                        new ArrayList<>(pending));
-                pending.removeAll(delivered);
-            }
-        } catch (RuntimeException ignored) {
-            // A bad cycle is just a quiet cycle: the next one runs
-            // in five minutes, and unexplained silence is a state
-            // the core already knows how to read.
         }
     }
 }

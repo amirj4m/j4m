@@ -15,6 +15,10 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
 /**
  * The whole interface: one honest paragraph, one button, one
  * status line. The person holding this phone was asked for exactly
@@ -76,7 +80,18 @@ public final class MainActivity extends Activity {
 
         setContentView(root);
         if (prefs().getBoolean(KEY_STARTED, false)) {
-            showActive();
+            showStatus();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Coming back to the screen re-reads the last cycle's
+        // outcome, so what the owner sees is never staler than the
+        // service's own record.
+        if (prefs().getBoolean(KEY_STARTED, false)) {
+            showStatus();
         }
     }
 
@@ -112,11 +127,53 @@ public final class MainActivity extends Activity {
             startService(svc);
         }
         prefs().edit().putBoolean(KEY_STARTED, true).apply();
-        showActive();
+        showStatus();
     }
 
-    private void showActive() {
-        status.setText("فعال است — دیگر کاری لازم نیست");
+    /**
+     * The honest status: what the last cycle actually did, read
+     * from the outcome the service persisted — never a bare
+     * «فعال است». In v1.0 this line was printed from the started
+     * flag alone, so it claimed health while every report had
+     * failed on its way out; the owner trusted it, and so did we.
+     * Now: no outcome yet means the first check is still running;
+     * an outcome shows its time, which edges answered, and whether
+     * the report was delivered.
+     */
+    private void showStatus() {
         startButton.setEnabled(false);
+        EyeCycle.Outcome outcome = EyeCycle.Outcome.fromStoreString(
+                prefs().getString(EyeService.KEY_LAST_OUTCOME, null));
+        if (outcome == null) {
+            status.setText("فعال است — اولین بررسی در حال انجام است…");
+            return;
+        }
+        String time = new SimpleDateFormat("HH:mm", Locale.US)
+                .format(new Date(outcome.atMs));
+        StringBuilder sb = new StringBuilder();
+        sb.append("آخرین بررسی: ").append(time);
+        for (EyeProbe.Result r : outcome.results) {
+            sb.append("\n").append(r.edge.name).append(": ");
+            if (r.reachable) {
+                sb.append("رسید (").append(r.latencyMs)
+                        .append(" ms)");
+            } else {
+                sb.append("نرسید");
+            }
+        }
+        sb.append("\n");
+        if (outcome.error != null) {
+            sb.append("این بررسی با خطا تمام شد؛ بررسی بعدی خودکار"
+                    + " انجام می‌شود.");
+        } else if (outcome.pending == 0 && outcome.delivered > 0) {
+            sb.append("گزارش ارسال شد — دیگر کاری لازم نیست");
+        } else if (outcome.delivered > 0) {
+            sb.append("گزارش ناقص ارسال شد؛ بقیه در نوبت بعدی"
+                    + " فرستاده می‌شود.");
+        } else {
+            sb.append("گزارش ارسال نشد؛ در نوبت بعدی دوباره تلاش"
+                    + " می‌شود.");
+        }
+        status.setText(sb.toString());
     }
 }

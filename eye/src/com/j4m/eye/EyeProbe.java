@@ -277,17 +277,18 @@ public final class EyeProbe {
 
     /**
      * Hand one result to the core through one relay. The report
-     * shape is the collector's contract, fixed in stage 8:
-     * {"edge", "reachable", "latency_ms", "ts"} — the core judges
-     * freshness by its own clock; ts is the eye's, kept for the
-     * record.
+     * shape is the collector's contract, fixed in stage 8 and
+     * extended in the real-phone fix: {"eye_id", "edge",
+     * "reachable", "latency_ms", "ts"} — the core judges freshness
+     * by its own clock; ts is the eye's, kept for the record. The
+     * eye_id is this install's own persistent identity (see
+     * EyeIdentity): the core stores each eye's witness separately,
+     * so two phones can never overwrite each other.
      */
-    public static boolean report(Edge relay, String token, Result r) {
-        String json = "{\"edge\":\"" + jsonEscape(r.edge.name)
-                + "\",\"reachable\":" + r.reachable
-                + ",\"latency_ms\":"
-                + (r.reachable ? Long.toString(r.latencyMs) : "null")
-                + ",\"ts\":" + (System.currentTimeMillis() / 1000L) + "}";
+    public static boolean report(Edge relay, String token, String eyeId,
+                                 Result r) {
+        String json = reportJson(eyeId, r,
+                System.currentTimeMillis() / 1000L);
         try {
             return httpStatus("POST", relay.relayBase() + "/eye/report",
                     token, json) == 200;
@@ -296,17 +297,29 @@ public final class EyeProbe {
         }
     }
 
+    /** The report body, factored out so the JVM tests can pin the
+     * contract without a network. */
+    static String reportJson(String eyeId, Result r, long tsSeconds) {
+        return "{\"eye_id\":\"" + jsonEscape(eyeId)
+                + "\",\"edge\":\"" + jsonEscape(r.edge.name)
+                + "\",\"reachable\":" + r.reachable
+                + ",\"latency_ms\":"
+                + (r.reachable ? Long.toString(r.latencyMs) : "null")
+                + ",\"ts\":" + tsSeconds + "}";
+    }
+
     /**
      * Deliver what can be delivered: each pending result is offered
      * to the relays in order until one takes it. Returns the results
      * that landed; the rest stay pending for the next cycle.
      */
     public static List<Result> reportAll(List<Edge> relays, String token,
+                                         String eyeId,
                                          List<Result> pending) {
         List<Result> delivered = new ArrayList<>();
         for (Result r : pending) {
             for (Edge relay : relays) {
-                if (report(relay, token, r)) {
+                if (report(relay, token, eyeId, r)) {
                     delivered.add(r);
                     break;
                 }

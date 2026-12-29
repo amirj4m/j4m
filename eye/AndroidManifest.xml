@@ -7,8 +7,8 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.j4m.eye"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="2"
+    android:versionName="1.1">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -20,9 +20,26 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!--
+      usesCleartextTraffic: the relays this app talks to are plain
+      HTTP by design — an edge's port 80 fronts the core, exactly
+      like a subscription fetch, and the core's own address is never
+      exposed to speak TLS to. With targetSdk 28+ Android DENIES
+      cleartext by default; v1.0 shipped without this attribute, so
+      on a real phone every fetch and every report died inside
+      HttpURLConnection ("Cleartext HTTP traffic not permitted")
+      while the identical code ran fine on a JVM — two phones
+      reported nothing, ever, and the status line still said
+      "active". The permission is declared app-wide because the
+      relay hosts are learned at runtime (bootstrap + the core's
+      own list), so no static host list can scope it; the scoping
+      that matters is in the code — EyeProbe only ever dials hosts
+      from its edge list.
+    -->
     <application
         android:label="بررسی اتصال"
         android:icon="@android:drawable/ic_menu_search"
+        android:usesCleartextTraffic="true"
         android:supportsRtl="true">
 
         <activity

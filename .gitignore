@@ -13,3 +13,4 @@ __pycache__/
 eye/gen/
 eye/build/
 *.jks
+eye/tests/build/
