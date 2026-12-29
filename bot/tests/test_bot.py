@@ -290,8 +290,11 @@ class BotTest(unittest.TestCase):
 
         self.transport.clear()
         self.bot.handle_update(self.cb(1014, "sub"))
+        # The walk-in's one link rides the assigned edge too —
+        # yellow follows green's assignment (the seeded edge).
         self.assertIn(
-            f"{SUB_BASE}/sub/{links['subscription']}",
+            "http://edge1.example.invalid"
+            f"/sub/{links['subscription']}",
             self.transport.all_text(),
         )
         self.transport.clear()
@@ -364,8 +367,20 @@ class BotTest(unittest.TestCase):
         _, links = self.register_via_bot(1005, root["links"]["invite"])
         self.transport.clear()
         self.bot.handle_update(self.cb(1005, "sub"))
-        expected = f"{SUB_BASE}/sub/{links['subscription']}"
-        self.assertIn(expected, self.transport.all_text())
+        text = self.transport.all_text()
+        # Exactly ONE link, spelled on the segment's assigned
+        # (active) edge — the test core's seeded edge — never the
+        # static canonical base and never a list (Amir's rule,
+        # 29 Dec 2026).
+        expected = (
+            "http://edge1.example.invalid"
+            f"/sub/{links['subscription']}"
+        )
+        self.assertIn(expected, text)
+        self.assertEqual(text.count("/sub/"), 1)
+        self.assertNotIn(f"{SUB_BASE}/sub/", text)
+        self.assertNotIn("آدرس ۱", text)
+        self.assertNotIn("آدرس ۲", text)
 
     def test_invite_button_sends_deep_link(self):
         root = self.make_root("Root BT6")
@@ -488,8 +503,9 @@ class BotTest(unittest.TestCase):
     # The subscription update travels the edge address it hangs
     # off; when that edge dies for a user, the update dies too.
     # The «دریافت کانفیگ تازه» button is the second road: the core's
-    # current render, delivered inside the chat, plus the same
-    # subscription URL spelled on every live edge's address.
+    # current render, delivered inside the chat, plus the ONE
+    # subscription link spelled on the active edge (Amir's rule,
+    # 29 Dec 2026 — a standby edge is never spelled to a user).
 
     def fetch_bundle_lines(self, token):
         import base64
@@ -524,8 +540,13 @@ class BotTest(unittest.TestCase):
             f"/sub/{links['subscription']}",
             text,
         )
+        # Exactly one subscription link in the whole delivery —
+        # no numbered addresses, no second spelling.
+        self.assertEqual(text.count("/sub/"), 1)
+        self.assertNotIn("آدرس ۱", text)
+        self.assertNotIn("آدرس ۲", text)
 
-    def test_fresh_configs_lists_every_live_edge(self):
+    def test_fresh_configs_spells_only_the_active_edge(self):
         root = self.make_root("Root SD2")
         _, links = self.register_via_bot(3003, root["links"]["invite"])
         code, edge = self.raw("POST", "/admin/edges", {
@@ -537,8 +558,11 @@ class BotTest(unittest.TestCase):
         self.bot.handle_update(self.cb(3003, "fresh"))
         text = self.transport.all_text()
         token = links["subscription"]
+        # The active edge's spelling arrives; the standby's never
+        # does (Amir's rule, 29 Dec 2026).
         self.assertIn(f"http://edge1.example.invalid/sub/{token}", text)
-        self.assertIn(f"http://edge2.example.invalid/sub/{token}", text)
+        self.assertNotIn("edge2.example.invalid", text)
+        self.assertEqual(text.count("/sub/"), 1)
 
     def test_fresh_configs_refused_for_stranger(self):
         self.bot.handle_update(self.msg(3004, "/start"))

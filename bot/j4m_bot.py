@@ -137,12 +137,6 @@ FRESH_TEXT = (
     "👇 هر لینک رو کپی کن و توی اپت وارد کن:"
 )
 
-FRESH_SUB_TEXT = (
-    "🔗 لینک اشتراکت روی همهٔ آدرس‌ها\n"
-    "📌 هر کدوم رو جدا توی اپت اضافه کن؛ اگه یه آدرس از کار افتاد،"
-    " اون یکی هنوز آپدیت می‌شه:"
-)
-
 FRESH_FAILED_TEXT = (
     "❌ الان کانفیگ تازه ساخته نشد\n"
     "کمی بعد دوباره تلاش کن"
@@ -166,14 +160,6 @@ EYE_TOKEN_FAILED_TEXT = (
     "❌ الان توکن اپ چشم در دسترس نیست\n"
     "کمی بعد دوباره تلاش کن"
 )
-
-# Edge labels: the bot names each subscription address by the
-# edge's city — the first word of its registered name — in Persian
-# where we know it, the raw name where we don't.
-EDGE_CITY_FA = {
-    "zurich": "زوریخ",
-    "frankfurt": "فرانکفورت",
-}
 
 # The official channel (Amir's ruling, 29 Dec 2026): every entrant
 # is introduced to it — news, fake-version warnings and notices
@@ -232,12 +218,6 @@ def cooldown_text(retry_after):
         "⏳ هنوز زوده — ریست لینک کول‌داون داره\n"
         f"🕐 {fa_duration(retry_after)} دیگه دوباره تلاش کن"
     )
-
-
-def edge_label(edge, index):
-    slug = (edge.get("name") or "").split("-", 1)[0].strip().lower()
-    city = EDGE_CITY_FA.get(slug, edge.get("name") or "")
-    return f"آدرس {fa_num(index + 1)} — {city}"
 
 
 def question_keyboard():
@@ -334,7 +314,7 @@ class CoreClient:
     def telegram_delivery(self, telegram_id):
         """The in-chat delivery payload for a bound account — the
         user's current rendered configs, their subscription token
-        and every live edge host — or None."""
+        and the segment's assigned (active) edge — or None."""
         code, obj = self._call(
             "GET", f"/telegram/users/{telegram_id}/delivery"
         )
@@ -454,11 +434,11 @@ class Bot:
         return token
 
     def edge_subscription_url(self, host, token):
-        """The same subscription, spelled on one edge's own
-        address: every edge fronts /sub/ on its port 80, so the
-        URL is that host plus the token path. Same token, another
-        road — if one host dies for the user, the other still
-        updates."""
+        """The subscription spelled on one edge's own address:
+        every edge fronts /sub/ on its port 80, so the URL is
+        that host plus the token path. Used for the segment's
+        assigned (active) edge — the one host a user ever sees
+        (Amir's rule, 29 Dec 2026)."""
         if "://" in host:
             return f"{host}/sub/{token}"
         return f"http://{host}/sub/{token}"
@@ -604,6 +584,35 @@ class Bot:
         )
         return self.tg.send_message(chat_id, text)
 
+    def _active_subscription_url(self, telegram_id, token):
+        """The ONE subscription URL a user ever receives (Amir's
+        rule, 29 Dec 2026): spelled on the segment's assigned
+        (active) edge, derived at tap time from the core's
+        delivery payload — never a list, never a standby. A
+        tap-time derivation cannot go stale: the old static
+        public base (J4M_PUBLIC_SUB_BASE) kept handing out
+        zurich-1's address after that edge was decommissioned
+        (proven live, 29 Dec 2026), and the every-live-edge
+        spelling that replaced it for a few hours was rejected
+        the same night. The canonical base remains only as the
+        fallback for a moment with no assigned edge at all."""
+        delivery = self.core.telegram_delivery(telegram_id)
+        edges = (delivery or {}).get("edges") or []
+        if edges:
+            return self.edge_subscription_url(edges[0]["host"], token)
+        return self.subscription_url(token)
+
+    def _send_my_config(self, chat_id, telegram_id, links):
+        """«کانفیگ من»: exactly one subscription link — the
+        active edge's spelling of the user's live token."""
+        return self.tg.send_message(
+            chat_id,
+            "🔗 کانفیگ تو (فقط برای خودت):\n"
+            + self._active_subscription_url(
+                telegram_id, links["subscription"]
+            ),
+        )
+
     def _send_fresh_configs(self, chat_id, telegram_id):
         """The second delivery road (stage 9, sub-delivery fix):
         the user's CURRENT configs, delivered inside this chat.
@@ -612,8 +621,8 @@ class Bot:
         heal it. The core renders at tap time against the current
         edge assignment; nothing is minted, reset or rotated here —
         the same live subscription, carried by hand. The follow-up
-        message spells the subscription URL on every live edge's
-        address, so the user can keep one fetch path per edge."""
+        message carries the ONE subscription link, spelled on the
+        active edge — the same single link «کانفیگ من» gives."""
         delivery = self.core.telegram_delivery(telegram_id)
         if delivery is None or not delivery.get("configs"):
             return self.tg.send_message(chat_id, FRESH_FAILED_TEXT)
@@ -621,18 +630,13 @@ class Bot:
             chat_id,
             FRESH_TEXT + "\n\n" + "\n\n".join(delivery["configs"]),
         )
-        token = delivery["subscription"]
-        lines = [FRESH_SUB_TEXT]
-        for i, edge in enumerate(delivery.get("edges") or []):
-            lines.append(
-                f"{edge_label(edge, i)}:\n"
-                + self.edge_subscription_url(edge["host"], token)
-            )
-        if len(lines) == 1:
-            # No live edge with a host: fall back to the one
-            # canonical subscription URL.
-            lines.append(self.subscription_url(token))
-        return self.tg.send_message(chat_id, "\n".join(lines))
+        return self.tg.send_message(
+            chat_id,
+            "🔗 کانفیگ تو (فقط برای خودت):\n"
+            + self._active_subscription_url(
+                telegram_id, delivery["subscription"]
+            ),
+        )
 
     def _send_eye_token(self, chat_id, telegram_id):
         """The eye token handout (stage 9, public eye release):
@@ -674,11 +678,7 @@ class Bot:
         if data == "menu":
             return self._send_menu(chat_id)
         if data == "sub":
-            return self.tg.send_message(
-                chat_id,
-                "🔗 کانفیگ تو (فقط برای خودت):\n"
-                + self.subscription_url(links["subscription"]),
-            )
+            return self._send_my_config(chat_id, telegram_id, links)
         if data == "fresh":
             return self._send_fresh_configs(chat_id, telegram_id)
         if data == "eye_token":
