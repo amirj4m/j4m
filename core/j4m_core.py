@@ -1196,6 +1196,19 @@ class Core:
             ).fetchone()
             return 200, {"edge": dict(row)}
 
+    def list_users(self):
+        """The panel's user table: every account with its place in
+        the tree. No link tokens and no credentials — the panel
+        revokes and resets through the dedicated endpoints; it never
+        needs to see a live link."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, parent_id, display_name, telegram_id,"
+                " user_code, segment, is_public_root, status,"
+                " created_at FROM users ORDER BY id"
+            ).fetchall()
+            return 200, {"users": [dict(r) for r in rows]}
+
     def admin_stats(self):
         """One read for the whole dashboard: users and tree growth,
         nodes with their last heartbeat, edges, the last day's event
@@ -1366,6 +1379,9 @@ def make_handler(core, api_tokens):
                 return self._send(code, obj)
             if parts == ["admin", "costs"]:
                 code, obj = core.list_costs()
+                return self._send(code, obj)
+            if parts == ["admin", "users"]:
+                code, obj = core.list_users()
                 return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])

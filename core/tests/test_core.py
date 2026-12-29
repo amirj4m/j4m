@@ -1447,6 +1447,21 @@ class Stage7AdminTest(unittest.TestCase):
         code, _ = self.panel("POST", "/admin/users/9999/revoke")
         self.assertEqual(code, 404)
 
+    def test_user_list_for_panel(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Listed Root"})
+        self.assertEqual(code, 201, root)
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"]
+                if u["id"] == root["user"]["id"]]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["display_name"], "Listed Root")
+        self.assertEqual(mine[0]["segment"], "green")
+        # The list must never carry live link tokens or credentials.
+        self.assertNotIn("subscription", mine[0])
+        self.assertNotIn("vless_uuid", mine[0])
+
     def test_revoke_edge(self):
         code, node = self.panel("POST", "/admin/nodes",
                                 {"name": "node-x"})
