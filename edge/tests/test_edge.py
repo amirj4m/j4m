@@ -111,6 +111,50 @@ class ParseForwardsTest(unittest.TestCase):
             j4m_edge.parse_forwards("1-99999:10443", "test")
 
 
+class ByteCounterTest(unittest.TestCase):
+    """Usage accounting, edge half: deltas are measured against
+    the last acknowledged baseline, so a failed report re-sends
+    and a restart can never double-count."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "edge"))
+        import j4m_edge
+        cls.mod = j4m_edge
+
+    def test_deltas_commit_and_resend(self):
+        c = self.mod.ByteCounter()
+        c.add(20000, up=100, down=40)
+        rows = c.deltas()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["door"], 20000)
+        self.assertEqual((rows[0]["up"], rows[0]["down"]), (100, 40))
+        # Not committed (the report failed): the same bytes are
+        # offered again, joined by whatever arrived since.
+        c.add(20000, up=50)
+        rows = c.deltas()
+        self.assertEqual((rows[0]["up"], rows[0]["down"]), (150, 40))
+        # Committed: the baseline moves and the door goes quiet.
+        c.commit()
+        self.assertEqual(c.deltas(), [])
+        c.add(20000, down=7)
+        rows = c.deltas()
+        self.assertEqual((rows[0]["up"], rows[0]["down"]), (0, 7))
+
+    def test_fresh_counter_starts_at_zero(self):
+        # A restarted edge is a fresh counter: totals and baseline
+        # are both zero, so its first delta is only what it relayed
+        # since it came up — never a replay of a previous life.
+        c = self.mod.ByteCounter()
+        self.assertEqual(c.deltas(), [])
+        c.add(20001, up=10, down=10)
+        rows = c.deltas()
+        self.assertEqual((rows[0]["up"], rows[0]["down"]), (10, 10))
+        # A doorless add (an uncounted forward) is ignored.
+        c.add(None, up=999)
+        self.assertEqual(len(c.deltas()), 1)
+
+
 class _FakeCore(threading.Thread):
     """A one-endpoint HTTP server that records what the edge sends
     it — the counting reporter test's stand-in for the real core."""
@@ -242,6 +286,178 @@ class EdgeStatsReportTest(unittest.TestCase):
         event = seen[-1]
         self.assertEqual(event["door"], self.listen)
         self.assertEqual(event["ip"], "127.0.0.1")
+
+
+class EdgeUsageReportTest(unittest.TestCase):
+    """Usage accounting over the wire: bytes pushed through a door
+    arrive at the core as per-door deltas, and an edge restart
+    mid-stream neither loses (beyond the unreported tail) nor
+    double-counts."""
+
+    PAYLOAD = b"u" * 100_000
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node = TcpEcho()
+        cls.node.start()
+        cls.udp_node = UdpEcho()
+        cls.udp_node.start()
+        cls.core = _FakeCore()
+        cls.core.start()
+        cls.listen = free_port(socket.SOCK_STREAM)
+        cls.udp_listen = free_port(socket.SOCK_DGRAM)
+
+    def _start_edge(self):
+        env = dict(
+            os.environ,
+            J4M_EDGE_TARGET_HOST="127.0.0.1",
+            J4M_EDGE_LISTEN_HOST="127.0.0.1",
+            J4M_EDGE_TCP_FORWARDS=f"{self.listen}:{self.node.port}",
+            J4M_EDGE_UDP_FORWARDS=f"{self.udp_listen}:{self.udp_node.port}",
+            J4M_EDGE_CORE_URL=f"http://127.0.0.1:{self.core.port}",
+            J4M_EDGE_TOKEN="throwaway-edge-token",
+            J4M_EDGE_NAME="edge-usage-test",
+            J4M_EDGE_REPORT_SECONDS="1",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, EDGE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", self.listen), timeout=1
+                ):
+                    return proc
+            except OSError:
+                if proc.poll() is not None:
+                    out = proc.stdout.read().decode()
+                    raise RuntimeError(f"edge exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("edge did not come up in time")
+
+    @staticmethod
+    def _stop(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def _usage_totals(self):
+        import json
+        up = down = 0
+        for post in self.core.posts:
+            if post["path"] != "/edges/stats":
+                continue
+            body = json.loads(post["body"])
+            for row in body.get("usage", []):
+                if row["door"] == self.listen:
+                    up += row["up"]
+                    down += row["down"]
+        return up, down
+
+    def _udp_usage_totals(self):
+        import json
+        up = down = 0
+        for post in self.core.posts:
+            if post["path"] != "/edges/stats":
+                continue
+            body = json.loads(post["body"])
+            for row in body.get("usage", []):
+                if row["door"] == self.udp_listen:
+                    up += row["up"]
+                    down += row["down"]
+        return up, down
+
+    def _push_tcp(self):
+        with socket.create_connection(
+            ("127.0.0.1", self.listen), timeout=10
+        ) as s:
+            s.sendall(self.PAYLOAD)
+            got = b""
+            while len(got) < len(self.PAYLOAD):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                got += chunk
+        self.assertEqual(got, self.PAYLOAD)
+
+    def _wait_usage(self, base, want_up, want_down, udp=False):
+        """Poll until the reported deltas beyond `base` reach the
+        wanted amounts; return the actual beyond-base totals. The
+        fake core is shared by the whole class, so every test
+        measures from its own baseline."""
+        totals = self._udp_usage_totals if udp else self._usage_totals
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            up, down = totals()
+            if up - base[0] >= want_up and down - base[1] >= want_down:
+                return up - base[0], down - base[1]
+            time.sleep(0.2)
+        up, down = totals()
+        return up - base[0], down - base[1]
+
+    def test_tcp_bytes_are_counted_per_door(self):
+        base = self._usage_totals()
+        proc = self._start_edge()
+        try:
+            self._push_tcp()
+            up, down = self._wait_usage(
+                base, len(self.PAYLOAD), len(self.PAYLOAD))
+            self.assertEqual(up, len(self.PAYLOAD))
+            self.assertEqual(down, len(self.PAYLOAD))
+        finally:
+            self._stop(proc)
+
+    def test_restart_does_not_double_count(self):
+        base = self._usage_totals()
+        proc = self._start_edge()
+        try:
+            self._push_tcp()
+            up, down = self._wait_usage(
+                base, len(self.PAYLOAD), len(self.PAYLOAD))
+            self.assertEqual((up, down),
+                             (len(self.PAYLOAD), len(self.PAYLOAD)))
+        finally:
+            self._stop(proc)
+        # A fresh edge on the same door: what it relays is counted
+        # once more — across both lives the ledger grows by exactly
+        # two payloads, not a byte more.
+        proc = self._start_edge()
+        try:
+            self._push_tcp()
+            up, down = self._wait_usage(
+                base, 2 * len(self.PAYLOAD), 2 * len(self.PAYLOAD))
+            self.assertEqual((up, down),
+                             (2 * len(self.PAYLOAD),
+                              2 * len(self.PAYLOAD)))
+        finally:
+            self._stop(proc)
+
+    @unittest.skipUnless(UDP_OK, UDP_SKIP_REASON)
+    def test_udp_bytes_are_counted_per_door(self):
+        base = self._udp_usage_totals()
+        proc = self._start_edge()
+        try:
+            sent = [b"a" * 1000, b"b" * 2000, b"c" * 3000]
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(5)
+            try:
+                for dgram in sent:
+                    s.sendto(dgram, ("127.0.0.1", self.udp_listen))
+                    got, _ = s.recvfrom(65536)
+                    self.assertEqual(got, dgram)
+            finally:
+                s.close()
+            total = sum(len(d) for d in sent)
+            up, down = self._wait_usage(base, total, total, udp=True)
+            self.assertEqual((up, down), (total, total))
+        finally:
+            self._stop(proc)
 
 
 class EdgeTest(unittest.TestCase):

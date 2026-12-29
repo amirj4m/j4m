@@ -29,10 +29,17 @@ Environment:
                            accepts (the door it arrived on + the real
                            source IP + the time) to the core, which
                            counts distinct source IPs per door owner.
-                           The edge still holds no user data of any
-                           kind — a door is just a port number here;
-                           without these variables it reports nothing
-                           and behaves exactly as before.
+                           The same report carries per-door byte
+                           deltas (usage accounting): the edge is the
+                           one place every byte passes, so it counts
+                           what it relays, per door and per direction
+                           — up is client -> node, down is node ->
+                           client — and the core accumulates the
+                           deltas per user per day. The edge still
+                           holds no user data of any kind — a door is
+                           just a port number here; without these
+                           variables it reports nothing and behaves
+                           exactly as before.
                            The same configuration also switches on
                            the heartbeat (stage 8): on the same
                            cadence the edge tells the core "I am
@@ -146,6 +153,58 @@ class ConnectionLog:
 CONNECTION_LOG = ConnectionLog()
 
 
+class ByteCounter:
+    """Per-door byte totals for usage accounting. Counters are
+    cumulative since process start; the reporter sends only the
+    delta against the baseline of what the core has already
+    acknowledged, and the baseline moves only after a report lands
+    (commit). A failed report therefore re-sends the same bytes in
+    the next delta — nothing lost, nothing counted twice. A restart
+    zeroes counters and baseline together: the bytes of at most one
+    report interval vanish, and nothing can ever be double-counted.
+    The counters live in memory on purpose; the durable ledger is
+    the core's, accumulated from these deltas."""
+
+    def __init__(self):
+        self.totals = {}    # door -> [up, down] since process start
+        self.reported = {}  # door -> [up, down] at the last ack
+
+    def add(self, door, up=0, down=0):
+        if door is None:
+            return
+        t = self.totals.setdefault(int(door), [0, 0])
+        t[0] += int(up)
+        t[1] += int(down)
+
+    def deltas(self):
+        """Report rows for everything the core has not yet
+        acknowledged: [{door, up, down, ts}]. A pure read — nothing
+        is marked as sent until commit() runs."""
+        rows = []
+        t = time.time()
+        for door, (up, down) in sorted(self.totals.items()):
+            base_up, base_down = self.reported.get(door, (0, 0))
+            if up > base_up or down > base_down:
+                rows.append({
+                    "door": door,
+                    "up": up - base_up,
+                    "down": down - base_down,
+                    "ts": t,
+                })
+        return rows
+
+    def commit(self):
+        """The last report landed: everything counted so far is
+        the new baseline."""
+        self.reported = {
+            door: (up, down)
+            for door, (up, down) in self.totals.items()
+        }
+
+
+BYTE_COUNTER = ByteCounter()
+
+
 def _post_json(core_url, token, path, payload):
     body = json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -156,27 +215,43 @@ def _post_json(core_url, token, path, payload):
         resp.read()
 
 
-def _post_stats(core_url, token, edge_name, events):
-    _post_json(core_url, token, "/edges/stats",
-               {"edge": edge_name, "connections": events})
+def _post_stats(core_url, token, edge_name, events, usage):
+    payload = {"edge": edge_name, "connections": events}
+    if usage:
+        # A core from before usage accounting simply ignores the
+        # extra field and the report still lands — the relay and
+        # the counting are unaffected; the byte ledger just starts
+        # whenever the core learns the field (deploy order: core
+        # first, then the edges).
+        payload["usage"] = usage
+    _post_json(core_url, token, "/edges/stats", payload)
 
 
 async def stats_reporter(core_url, token, edge_name, interval):
-    """Sends the connection log to the core every interval. A failed
-    send keeps the events for the next round; the relay itself never
-    notices any of this."""
+    """Sends the connection log and the byte deltas to the core
+    every interval. A failed send keeps both for the next round —
+    the events go back in the log and the byte baseline does not
+    move; the relay itself never notices any of this. A report
+    goes out when either half has something to say: a long-lived
+    connection produces bytes long after its accept event was
+    reported, and those bytes must not wait for the next new
+    connection to be counted."""
     while True:
         await asyncio.sleep(interval)
         events = CONNECTION_LOG.take()
-        if not events:
+        usage = BYTE_COUNTER.deltas()
+        if not events and not usage:
             continue
         try:
             await asyncio.to_thread(
-                _post_stats, core_url, token, edge_name, events)
+                _post_stats, core_url, token, edge_name, events,
+                usage)
         except (urllib.error.URLError, OSError) as e:
             CONNECTION_LOG.put_back(events)
             log(f"stats report failed; keeping {len(events)} "
                 f"events: {e}")
+        else:
+            BYTE_COUNTER.commit()
 
 
 # -- heartbeat (stage 8) ---------------------------------------------------
@@ -210,12 +285,14 @@ async def heartbeat_reporter(core_url, token, edge_name, interval,
 # -- TCP -----------------------------------------------------------------
 
 
-async def _pipe(reader, writer):
+async def _pipe(reader, writer, on_bytes=None):
     try:
         while True:
             data = await reader.read(65536)
             if not data:
                 break
+            if on_bytes is not None:
+                on_bytes(len(data))
             writer.write(data)
             await writer.drain()
     except (ConnectionError, asyncio.CancelledError):
@@ -242,9 +319,14 @@ async def _tcp_handle(client_reader, client_writer, target_port,
     except OSError:
         client_writer.close()
         return
+    # Byte counting rides the pipes themselves: every chunk is
+    # counted in the direction it travels, on the door it arrived
+    # on. Up is client -> node; down is node -> client.
     await asyncio.gather(
-        _pipe(client_reader, node_writer),
-        _pipe(node_reader, client_writer),
+        _pipe(client_reader, node_writer,
+              lambda n: BYTE_COUNTER.add(listen_port, up=n)),
+        _pipe(node_reader, client_writer,
+              lambda n: BYTE_COUNTER.add(listen_port, down=n)),
     )
     for w in (client_writer, node_writer):
         try:
@@ -278,6 +360,8 @@ class _UdpUpstream(asyncio.DatagramProtocol):
         self.transport = transport
 
     def datagram_received(self, data, addr):
+        # Down: node -> client, counted on the listener's door.
+        BYTE_COUNTER.add(self.relay.listen_port, down=len(data))
         self.relay.send_to_client(data, self.client_addr)
 
     def error_received(self, exc):
@@ -329,6 +413,10 @@ class _UdpListener(asyncio.DatagramProtocol):
             entry["transport"].close()
 
     def datagram_received(self, data, addr):
+        # Up: client -> node. Counted at receipt on this door —
+        # the datagram crossed the edge addressed to the node,
+        # whether it rides an open session or waits for one.
+        BYTE_COUNTER.add(self.listen_port, up=len(data))
         entry = self.sessions.get(addr)
         if entry is None:
             entry = {"transport": None, "pending": [data], "timer": None}
