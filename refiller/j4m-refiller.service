@@ -1,0 +1,13 @@
+[Unit]
+Description=J4M standby refiller (watches the edge fleet, rebuilds a missing standby)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/j4m-refiller/j4m_refiller.py --env %h/j4m-refiller/refiller.env
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
