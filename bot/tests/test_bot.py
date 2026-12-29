@@ -241,7 +241,7 @@ class BotTest(unittest.TestCase):
         self.bot.handle_update(self.msg(1012, "/start"))
         self.transport.clear()
         self.bot.handle_update(self.cb(1012, "ref_yes"))
-        self.assertIn("لینک دعوتی", self.transport.all_text())
+        self.assertIn("لینک دعوتت", self.transport.all_text())
         self.assertIn("Start", self.transport.all_text())
         self.assertIsNone(self.bot.core.telegram_state(1012))
 
@@ -260,7 +260,7 @@ class BotTest(unittest.TestCase):
         # The same red warning green gets, plus the one honest line
         # about the separate public section.
         self.assertIn("🔴", text)
-        self.assertIn("باطل می‌شود", text)
+        self.assertIn("باطل می‌شه", text)
         self.assertIn("بخش عمومی", text)
         # The menu followed, and the issued subscription serves.
         self.assertTrue(self.button_datas())
@@ -319,7 +319,7 @@ class BotTest(unittest.TestCase):
         self.assertEqual(user["parent_id"], root["user"]["id"])
         self.assertEqual(user["telegram_id"], 1003)
         # The red warning went out at issuance...
-        self.assertIn("باطل می‌شود", self.transport.all_text())
+        self.assertIn("باطل می‌شه", self.transport.all_text())
         self.assertIn("🔴", self.transport.all_text())
         # ...and a menu with the four buttons was shown.
         markups = [m["markup"] for m in self.transport.sent if m["markup"]]
@@ -368,7 +368,7 @@ class BotTest(unittest.TestCase):
         self.assertEqual(self.fetch_sub(old_token), 200)
         self.transport.clear()
         self.bot.handle_update(self.cb(1007, "reset_sub"))
-        self.assertIn("می‌میرد", self.transport.all_text())
+        self.assertIn("می‌میره", self.transport.all_text())
         self.bot.handle_update(self.cb(1007, "reset_sub_yes"))
         _, new_links = self.bot.core.telegram_state(1007)
         new_token = new_links["subscription"]
