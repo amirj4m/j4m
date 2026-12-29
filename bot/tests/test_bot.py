@@ -214,6 +214,17 @@ class BotTest(unittest.TestCase):
             for kb in markups
             for row in kb["inline_keyboard"]
             for btn in row
+            if "callback_data" in btn
+        ]
+
+    def url_buttons(self):
+        markups = [m["markup"] for m in self.transport.sent if m["markup"]]
+        return [
+            btn
+            for kb in markups
+            for row in kb["inline_keyboard"]
+            for btn in row
+            if "url" in btn
         ]
 
     # -- stage 6.5: the front-door question and the yellow door ---------
@@ -329,6 +340,7 @@ class BotTest(unittest.TestCase):
             for kb in markups
             for row in kb["inline_keyboard"]
             for btn in row
+            if "callback_data" in btn
         ]
         for expected in ("sub", "invite", "reset_sub", "reset_invite"):
             self.assertIn(expected, datas)
@@ -467,6 +479,61 @@ class BotTest(unittest.TestCase):
         self.assertIn(
             f"https://t.me/{BOT_USERNAME}?start=", text
         )
+
+    # -- the official channel introduction ----------------------------
+
+    def channel_blocks(self):
+        return [
+            m for m in self.transport.sent
+            if m["text"] == j4m_bot.CHANNEL_TEXT
+        ]
+
+    def test_invite_registration_introduces_the_channel(self):
+        root = self.make_root("Root CH1")
+        self.register_via_bot(2001, root["links"]["invite"])
+        blocks = self.channel_blocks()
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("کانال رسمی", blocks[0]["text"])
+        self.assertIn("نسخه‌های جعلی", blocks[0]["text"])
+        joins = [
+            b for b in self.url_buttons()
+            if b["url"] == "https://t.me/j4mProtocol"
+            and b["text"] == "عضویت در کانال"
+        ]
+        self.assertTrue(joins)
+
+    def test_walkin_registration_introduces_the_channel(self):
+        self.make_public_root()
+        self.bot.handle_update(self.msg(2002, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(2002, "ref_no"))
+        self.assertIsNotNone(self.bot.core.telegram_state(2002))
+        self.assertEqual(len(self.channel_blocks()), 1)
+        self.assertIn(
+            "https://t.me/j4mProtocol",
+            [b["url"] for b in self.url_buttons()],
+        )
+
+    def test_returning_user_start_introduces_the_channel_once(self):
+        root = self.make_root("Root CH3")
+        self.register_via_bot(2003, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.msg(2003, "/start"))
+        # Exactly one channel block in this /start response…
+        self.assertEqual(len(self.channel_blocks()), 1)
+        # …and the menu still followed it.
+        self.assertIn("sub", self.button_datas())
+
+    def test_menu_carries_the_channel_button(self):
+        root = self.make_root("Root CH4")
+        self.register_via_bot(2004, root["links"]["invite"])
+        menu_buttons = [
+            b for b in self.url_buttons()
+            if b["text"] == "📢 کانال رسمی J4M"
+        ]
+        self.assertTrue(menu_buttons)
+        self.assertEqual(
+            menu_buttons[0]["url"], "https://t.me/j4mProtocol")
 
 
 if __name__ == "__main__":
