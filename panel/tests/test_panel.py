@@ -379,9 +379,12 @@ class PanelTest(unittest.TestCase):
         self.assertNotIn("Idle User", body)
 
     def test_usage_bytes_on_users_page_and_dashboard(self):
-        # Usage accounting: byte deltas reported on a user's doors
-        # show on the users page in readable units — today and
-        # total — and the dashboard carries the fleet's day.
+        # Usage accounting: byte deltas from one real source on a
+        # user's doors show on the users page in readable units —
+        # today and total — and the dashboard carries the fleet's
+        # day. (Since the meter fix, usage is credited per source
+        # under the real-traffic floor, so the report carries the
+        # source IP a real session would have.)
         code, root = self.core_call(
             "POST", "/admin/roots", {"display_name": "Data User"})
         self.assertEqual(code, 201, root)
@@ -391,8 +394,8 @@ class PanelTest(unittest.TestCase):
             "edge": "edge-1",
             "connections": [],
             "usage": [
-                {"door": user["door_tcp"], "up": 2_000_000,
-                 "down": 3_500_000, "ts": t},
+                {"door": user["door_tcp"], "ip": "198.51.100.20",
+                 "up": 2_000_000, "down": 3_500_000, "ts": t},
             ],
         })
         self.assertEqual(code, 200, obj)

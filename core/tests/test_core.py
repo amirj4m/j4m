@@ -1885,9 +1885,10 @@ class ConcurrentCountingTest(unittest.TestCase):
 
     def test_unattributed_bytes_qualify_nobody(self):
         """An older edge reports byte deltas per door with no
-        source IP: the usage ledger takes them, but the ceiling
-        cannot attribute them, so they count for nobody — the
-        safe side of a mixed fleet during a rollout."""
+        source IP: they can be attributed to no source, so they
+        count for nobody — not toward the ceiling, and (since
+        the meter fix) not as usage either — the safe side of a
+        mixed fleet during a rollout."""
         code, root = self.call("POST", "/admin/roots",
                                {"display_name": "Old Edge"})
         self.assertEqual(code, 201, root)
@@ -3076,16 +3077,19 @@ class UsageAccountingTest(unittest.TestCase):
         user = self.make_root("Heavy Nephew")
         t = time.time()
         # Two doors of the same user in one report, then a second
-        # report: every delta lands on the same owner and day.
+        # report: every delta of the one real source lands on the
+        # same owner and day. (Since the meter fix the deltas
+        # carry their source IP — usage is credited per source
+        # under the real-traffic floor.)
         self.report_usage([
-            {"door": user["door_tcp"], "up": 1000, "down": 5000,
-             "ts": t},
-            {"door": user["door_hy2"], "up": 2000, "down": 6000,
-             "ts": t},
+            {"door": user["door_tcp"], "ip": "198.51.100.30",
+             "up": 1000, "down": 5000, "ts": t},
+            {"door": user["door_hy2"], "ip": "198.51.100.30",
+             "up": 2000, "down": 6000, "ts": t},
         ])
         self.report_usage([
-            {"door": user["door_tcp"], "up": 500, "down": 1500,
-             "ts": t},
+            {"door": user["door_tcp"], "ip": "198.51.100.30",
+             "up": 500, "down": 1500, "ts": t},
         ])
         row = self.listed(user["id"])
         self.assertEqual(row["usage_bytes"], {
@@ -3099,8 +3103,8 @@ class UsageAccountingTest(unittest.TestCase):
         user = self.make_root("Weekend Visitor")
         old_ts = time.time() - 3 * 86400
         self.report_usage([
-            {"door": user["door_tuic"], "up": 777, "down": 888,
-             "ts": old_ts},
+            {"door": user["door_tuic"], "ip": "198.51.100.31",
+             "up": 777, "down": 888, "ts": old_ts},
         ])
         row = self.listed(user["id"])
         # Not today's bytes — but fully inside the totals.
@@ -3148,8 +3152,8 @@ class UsageAccountingTest(unittest.TestCase):
         user = self.make_root("Fleet Contributor")
         t = time.time()
         self.report_usage([
-            {"door": user["door_tcp"], "up": 4000, "down": 9000,
-             "ts": t},
+            {"door": user["door_tcp"], "ip": "198.51.100.32",
+             "up": 4000, "down": 9000, "ts": t},
         ])
         code, after = self.panel("GET", "/admin/stats")
         self.assertEqual(code, 200, after)
@@ -3160,6 +3164,130 @@ class UsageAccountingTest(unittest.TestCase):
             after["usage"]["today_down"]
             - before["usage"]["today_down"],
             9000)
+
+    def test_scanner_noise_is_not_usage(self):
+        """The owner's ruling of 29 Dec 2026: knocking is not
+        usage. The production pattern — many sources shouting up
+        a door with nothing back down (failed handshakes), two-way
+        trickles that stay under the floor even repeated, and one
+        large unattributed row from an old edge — must leave the
+        user's ledger at exactly zero, however often it repeats.
+        Before this fix exactly these bytes showed up as
+        kilobytes of "usage" on accounts that never connected."""
+        user = self.make_root("Scanned Silently")
+        t = time.time()
+        rows = []
+        for n in range(1, 8):
+            rows.append({"door": user["door_tcp"],
+                         "ip": f"192.0.2.{n}", "up": 400,
+                         "down": 0, "ts": t})
+            rows.append({"door": user["door_tcp"],
+                         "ip": f"198.51.100.{n}", "up": 120,
+                         "down": 120, "ts": t})
+        rows.append({"door": user["door_tcp"], "up": 90000,
+                     "down": 90000, "ts": t})
+        for _ in range(3):
+            self.report_usage(rows)
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"], {
+            "today_up": 0, "today_down": 0,
+            "total_up": 0, "total_down": 0,
+        })
+
+    def test_real_session_counts_in_full_once_it_proves_itself(self):
+        """Qualification reads the source's DAY total, not each
+        60-second delta: a session whose first report is a small
+        handshake counts nothing yet; once its day total clears
+        the floor, the ledger takes the FULL total — the small
+        first delta included — and later deltas add only
+        themselves, never a second helping of the bytes that
+        qualified the source."""
+        user = self.make_root("Slow Starter")
+        t = time.time()
+        door = user["door_tcp"]
+        ip = "203.0.113.40"
+        self.report_usage([
+            {"door": door, "ip": ip, "up": 200, "down": 100,
+             "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"]["total_up"], 0)
+        self.assertEqual(row["usage_bytes"]["total_down"], 0)
+        self.report_usage([
+            {"door": door, "ip": ip, "up": 5000, "down": 9000,
+             "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"], {
+            "today_up": 5200, "today_down": 9100,
+            "total_up": 5200, "total_down": 9100,
+        })
+        self.report_usage([
+            {"door": door, "ip": ip, "up": 100, "down": 100,
+             "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"]["total_up"], 5300)
+        self.assertEqual(row["usage_bytes"]["total_down"], 9200)
+
+    def test_mixed_noise_and_real_traffic_on_one_door(self):
+        """The production picture of 29 Dec 2026 on one door: a
+        rain of scanner knocks (up-only, and a two-way trickle
+        under the floor) beside one real household. The ledger
+        takes the household's bytes and nothing else."""
+        user = self.make_root("One Real Household")
+        t = time.time()
+        door = user["door_tcp"]
+        self.report_usage([
+            {"door": door, "ip": "192.0.2.50", "up": 60000,
+             "down": 0, "ts": t},
+            {"door": door, "ip": "192.0.2.51", "up": 300,
+             "down": 300, "ts": t},
+            {"door": door, "ip": "203.0.113.60", "up": 8000,
+             "down": 20000, "ts": t},
+        ])
+        row = self.listed(user["id"])
+        self.assertEqual(row["usage_bytes"], {
+            "today_up": 8000, "today_down": 20000,
+            "total_up": 8000, "total_down": 20000,
+        })
+
+    def test_fleet_day_equals_the_sum_of_qualified_users(self):
+        """The dashboard's fleet line and the per-user numbers
+        are two reads of one ledger: after a mixed report the
+        fleet's day grows by exactly the one qualified user's
+        bytes, and the sum over the listed users' today-bytes
+        equals the fleet figure outright."""
+        code, before = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, before)
+        real = self.make_root("Fleet Real")
+        noisy = self.make_root("Fleet Noise")
+        t = time.time()
+        self.report_usage([
+            {"door": real["door_tcp"], "ip": "203.0.113.70",
+             "up": 4000, "down": 9000, "ts": t},
+            {"door": noisy["door_tcp"], "ip": "192.0.2.70",
+             "up": 50000, "down": 0, "ts": t},
+            {"door": noisy["door_hy2"], "ip": "192.0.2.71",
+             "up": 200, "down": 200, "ts": t},
+        ])
+        code, after = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, after)
+        self.assertEqual(
+            after["usage"]["today_up"] - before["usage"]["today_up"],
+            4000)
+        self.assertEqual(
+            after["usage"]["today_down"]
+            - before["usage"]["today_down"],
+            9000)
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        sum_up = sum(u["usage_bytes"]["today_up"]
+                     for u in obj["users"])
+        sum_down = sum(u["usage_bytes"]["today_down"]
+                       for u in obj["users"])
+        self.assertEqual(sum_up, after["usage"]["today_up"])
+        self.assertEqual(sum_down, after["usage"]["today_down"])
 
 
 if __name__ == "__main__":
