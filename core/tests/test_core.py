@@ -1267,5 +1267,279 @@ class Stage66MigrationTest(unittest.TestCase):
             tmp.cleanup()
 
 
+PANEL_TOKEN = "throwaway-panel-token"  # the panel's own credential, stage 7
+
+
+class Stage7AdminTest(unittest.TestCase):
+    """Stage 7: the admin API behind the panel — stats, the cost
+    ledger with its EUR 50 alarm, and the revoke switches. Boots its
+    own core with a panel token so the panel credential is exercised
+    exactly the way production will use it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_BOT_TOKEN=BOT_TOKEN,
+            J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call_as(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def panel(self, method, path, body=None):
+        return self.call_as(PANEL_TOKEN, method, path, body)
+
+    def fetch_sub(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def test_stats_requires_auth(self):
+        code, _ = self.call_as(None, "GET", "/admin/stats")
+        self.assertEqual(code, 401)
+        code, _ = self.call_as("wrong-token", "GET", "/admin/stats")
+        self.assertEqual(code, 401)
+
+    def test_stats_shape_and_counts(self):
+        # Delta-based: the class shares one database across methods,
+        # so this test measures what its own root changes.
+        code, before = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, before)
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Stats Root"})
+        self.assertEqual(code, 201, root)
+        code, stats = self.panel("GET", "/admin/stats")
+        self.assertEqual(code, 200, stats)
+        self.assertEqual(stats["users"]["total"],
+                         before["users"]["total"] + 1)
+        self.assertEqual(stats["users"]["active"],
+                         before["users"]["active"] + 1)
+        self.assertEqual(
+            stats["users"]["by_segment"].get("green", 0),
+            before["users"]["by_segment"].get("green", 0) + 1)
+        signups = sum(g["signups"] for g in stats["users"]["growth_14d"])
+        signups_before = sum(
+            g["signups"] for g in before["users"]["growth_14d"])
+        self.assertEqual(signups, signups_before + 1)
+        self.assertIn("monthly_recurring_eur", stats["costs"])
+        self.assertIn("alarm", stats["costs"])
+        self.assertEqual(stats["events"]["errors_last_24h"], 0)
+        self.assertGreaterEqual(stats["events"]["last_24h"], 1)
+
+    def test_cost_ledger_and_alarm(self):
+        code, obj = self.panel("POST", "/admin/costs", {
+            "label": "core box", "amount_eur": 6.0,
+            "period": "monthly", "renewal_date": "2027-01-28"})
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["summary"]["monthly_recurring_eur"], 6.0)
+        self.assertFalse(obj["summary"]["alarm"])
+        # Crossing the EUR 50 line must trip the alarm.
+        code, obj = self.panel("POST", "/admin/costs", {
+            "label": "edge fleet", "amount_eur": 45.0,
+            "period": "monthly"})
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["summary"]["monthly_recurring_eur"], 51.0)
+        self.assertTrue(obj["summary"]["alarm"])
+        # A one-off is real spend but not burn rate.
+        code, obj = self.panel("POST", "/admin/costs", {
+            "label": "setup fee", "amount_eur": 100.0,
+            "period": "one-off"})
+        self.assertEqual(code, 201, obj)
+        self.assertEqual(obj["summary"]["monthly_recurring_eur"], 51.0)
+        self.assertEqual(obj["summary"]["one_off_total_eur"], 100.0)
+        code, obj = self.panel("GET", "/admin/costs")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(len(obj["costs"]), 3)
+
+    def test_cost_validation(self):
+        for body in (
+            {"amount_eur": 5.0},                              # no label
+            {"label": "x", "amount_eur": -1},                 # negative
+            {"label": "x", "amount_eur": 5.0,
+             "period": "weekly"},                             # bad period
+            {"label": "x", "amount_eur": 5.0,
+             "node_id": 9999},                                # no such node
+        ):
+            code, obj = self.panel("POST", "/admin/costs", body)
+            self.assertIn(code, (400, 404), (body, obj))
+
+    def test_revoke_user_kills_both_links(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Doomed Root"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        sub_token = root["links"]["subscription"]
+        invite_token = root["links"]["invite"]
+        code, _ = self.fetch_sub(sub_token)
+        self.assertEqual(code, 200)
+        code, obj = self.panel("POST", f"/admin/users/{user_id}/revoke")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["status"], "revoked")
+        # The subscription link is dead and the invite no longer
+        # registers anyone.
+        code, _ = self.fetch_sub(sub_token)
+        self.assertEqual(code, 404)
+        code, obj = self.call_as(
+            BOT_TOKEN, "POST", "/telegram/register",
+            {"invite_token": invite_token, "telegram_id": 424242,
+             "display_name": "Latecomer"})
+        self.assertNotEqual(code, 201, obj)
+        # Revoking a ghost is a 404, not a crash.
+        code, _ = self.panel("POST", "/admin/users/9999/revoke")
+        self.assertEqual(code, 404)
+
+    def test_user_list_for_panel(self):
+        code, root = self.panel("POST", "/admin/roots",
+                                {"display_name": "Listed Root"})
+        self.assertEqual(code, 201, root)
+        code, obj = self.panel("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"]
+                if u["id"] == root["user"]["id"]]
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(mine[0]["display_name"], "Listed Root")
+        self.assertEqual(mine[0]["segment"], "green")
+        # The list must never carry live link tokens or credentials.
+        self.assertNotIn("subscription", mine[0])
+        self.assertNotIn("vless_uuid", mine[0])
+
+    def test_updates_endpoint_shape_before_any_check(self):
+        code, obj = self.panel("GET", "/admin/updates")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(set(obj["engines"]), {"singbox", "xray"})
+        for info in obj["engines"].values():
+            self.assertIsNone(info["latest"])
+            self.assertFalse(info["update_available"])
+
+    def test_revoke_edge(self):
+        code, node = self.panel("POST", "/admin/nodes",
+                                {"name": "node-x"})
+        self.assertEqual(code, 201, node)
+        code, edge = self.panel("POST", "/admin/edges", {
+            "node_id": node["node"]["id"],
+            "address": "203.0.113.10"})
+        self.assertEqual(code, 201, edge)
+        edge_id = edge["edge"]["id"]
+        code, obj = self.panel("POST", f"/admin/edges/{edge_id}/revoke")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["edge"]["status"], "revoked")
+        code, _ = self.panel("POST", "/admin/edges/9999/revoke")
+        self.assertEqual(code, 404)
+
+
+class Stage7WatchmanTest(unittest.TestCase):
+    """The update watchman, unit-level: the Core gets a fake release
+    fetcher, so no test ever touches the real GitHub. A node that
+    heartbeats an old engine version must light up as
+    update-available; a failed fetch must read as a failed check,
+    not as 'no update'."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, REPO_ROOT)
+        sys.path.insert(0, os.path.join(REPO_ROOT, "core"))
+        import j4m_core
+        cls.j4m_core = j4m_core
+
+    def make_core(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        def fake_fetcher(repo):
+            if "sing-box" in repo:
+                return {"tag": "9.9.9",
+                        "url": "https://example.invalid/rel"}
+            raise OSError("network is down (fake)")
+
+        return self.j4m_core.Core(
+            os.path.join(tmp.name, "watchman.db"),
+            release_fetcher=fake_fetcher)
+
+    def test_check_records_latest_and_failure(self):
+        core = self.make_core()
+        code, view = core.check_updates()
+        self.assertEqual(code, 200)
+        self.assertEqual(view["engines"]["singbox"]["latest"], "9.9.9")
+        self.assertIsNone(view["engines"]["xray"]["latest"])
+        self.assertIn("network is down",
+                      view["engines"]["xray"]["error"])
+
+    def test_old_running_version_flags_update(self):
+        core = self.make_core()
+        core.node_heartbeat("node-1", "singbox", "1.0.0")
+        core.check_updates()
+        code, view = core.updates_status()
+        self.assertEqual(code, 200)
+        singbox = view["engines"]["singbox"]
+        self.assertTrue(singbox["update_available"])
+        self.assertEqual(singbox["running"],
+                         [{"node": "node-1", "version": "1.0.0"}])
+        # Same version as the latest release: no flag.
+        core.node_heartbeat("node-2", "singbox", "9.9.9")
+        code, view = core.updates_status()
+        versions = {n["node"]: n["version"]
+                    for n in view["engines"]["singbox"]["running"]}
+        self.assertEqual(versions["node-2"], "9.9.9")
+
+
 if __name__ == "__main__":
     unittest.main()

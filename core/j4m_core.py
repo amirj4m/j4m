@@ -15,6 +15,8 @@ Environment:
     J4M_CORE_BOT_TOKEN  optional second bearer token, issued to the
                      Telegram bot so it holds a credential of its own
                      (revocable without touching the main token)
+    J4M_CORE_PANEL_TOKEN  optional third bearer token, issued to the
+                     admin panel (stage 7) on the same terms
     J4M_CORE_DB      SQLite path (default: j4m-core.db)
     J4M_CORE_HOST    bind host (default: 127.0.0.1)
     J4M_CORE_PORT    bind port (default: 8787)
@@ -161,6 +163,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(
@@ -275,6 +278,31 @@ def now():
     return time.time()
 
 
+#: The engine update watchman (stage 7; the owner's decision of
+#: 26 Dec 2026 puts it inside the panel's world, not in a hidden
+#: cron): these are the GitHub repos whose releases matter — a new
+#: sing-box or xray release can carry a REALITY fix the fleet needs.
+ENGINE_REPOS = {
+    "singbox": "SagerNet/sing-box",
+    "xray": "XTLS/Xray-core",
+}
+
+
+def fetch_latest_release(repo):
+    """The newest release of a GitHub repo as
+    {"tag": ..., "url": ...}. Raises on any failure; the caller
+    records the failure instead of crashing."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "j4m-core-watchman"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read())
+    return {"tag": str(data.get("tag_name", "")).lstrip("v"),
+            "url": data.get("html_url", "")}
+
+
 def new_token():
     return secrets.token_hex(16)
 
@@ -292,8 +320,13 @@ class Core:
     """Owns the database. Every mutation goes through here, under one
     lock, so the single-writer law holds even with a threading server."""
 
-    def __init__(self, db_path):
+    def __init__(self, db_path, release_fetcher=None):
         self.lock = threading.Lock()
+        # The update watchman's one outside contact: fetch the latest
+        # release of an engine's GitHub repo. Injectable so tests
+        # never touch the network.
+        self._release_fetcher = release_fetcher or fetch_latest_release
+        self._updates = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -1033,11 +1066,14 @@ class Core:
             ).fetchone()
             return 200, {"node": dict(row)}
 
-    def node_heartbeat(self, node_name, engine=None):
+    def node_heartbeat(self, node_name, engine=None,
+                       engine_version=None):
         with self.lock:
             payload = {"node": node_name}
             if engine:
                 payload["engine"] = engine
+            if engine_version:
+                payload["engine_version"] = engine_version
             self._event("node_heartbeat", payload)
             self.db.commit()
             return 200, {"ok": True, "node": node_name}
@@ -1057,6 +1093,308 @@ class Core:
                     }
                     for r in rows
                 ]
+            }
+
+    # -- admin / panel (stage 7) --------------------------------------
+    # Everything the admin panel shows comes through these methods.
+    # The panel is a reader and a requester, never a second writer:
+    # it holds no database access of its own (the one-door rule,
+    # stage 4 decision). Anything the dashboard displays must be
+    # computable from the core's own tables — if a number cannot be
+    # derived here, the panel does not show it.
+
+    #: The sustainability trigger from the stage-7 decision (notebook
+    #: 4.11): when the recurring monthly server spend crosses this
+    #: line, the funding model gets decided. The panel's job is only
+    #: to make the crossing impossible to miss.
+    COST_ALARM_EUR = 50.0
+
+    def _cost_summary(self):
+        """Recurring monthly burn from the costs ledger. Caller holds
+        the lock. Yearly rows are spread over twelve months; one-off
+        rows are real spend but not burn rate, so they are reported
+        separately and stay out of the alarm figure."""
+        rows = self.db.execute("SELECT * FROM costs").fetchall()
+        monthly = 0.0
+        one_off_total = 0.0
+        for r in rows:
+            amount = r["amount_eur"] or 0.0
+            if r["period"] == "monthly":
+                monthly += amount
+            elif r["period"] == "yearly":
+                monthly += amount / 12.0
+            elif r["period"] == "one-off":
+                one_off_total += amount
+        return {
+            "monthly_recurring_eur": round(monthly, 2),
+            "one_off_total_eur": round(one_off_total, 2),
+            "alarm_eur": self.COST_ALARM_EUR,
+            "alarm": monthly >= self.COST_ALARM_EUR,
+        }
+
+    def list_costs(self):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM costs ORDER BY id"
+            ).fetchall()
+            return 200, {
+                "costs": [dict(r) for r in rows],
+                "summary": self._cost_summary(),
+            }
+
+    def add_cost(self, label, amount_eur, period="monthly",
+                 renewal_date=None, node_id=None):
+        with self.lock:
+            if not isinstance(label, str) or not label.strip():
+                return 400, {"error": "label required"}
+            if not isinstance(amount_eur, (int, float)) \
+                    or isinstance(amount_eur, bool) or amount_eur < 0:
+                return 400, {"error": "amount_eur must be a number >= 0"}
+            if period not in ("monthly", "yearly", "one-off"):
+                return 400, {
+                    "error": "period must be monthly, yearly or one-off"
+                }
+            if node_id is not None:
+                node = self.db.execute(
+                    "SELECT id FROM nodes WHERE id = ?", (node_id,)
+                ).fetchone()
+                if node is None:
+                    return 404, {"error": "no such node"}
+            cur = self.db.execute(
+                "INSERT INTO costs (node_id, label, amount_eur, period,"
+                " renewal_date) VALUES (?, ?, ?, ?, ?)",
+                (node_id, label.strip(), float(amount_eur), period,
+                 renewal_date),
+            )
+            self._event("cost_added", {"cost_id": cur.lastrowid,
+                                       "label": label.strip(),
+                                       "amount_eur": float(amount_eur),
+                                       "period": period})
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM costs WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return 201, {"cost": dict(row),
+                         "summary": self._cost_summary()}
+
+    def revoke_user(self, user_id):
+        """The panel's kill switch for one user: the account is
+        marked revoked and both permanent links die in the same
+        transaction. The row and the tree stay — attribution history
+        is never deleted (design rule since the audit)."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such user"}
+            t = now()
+            self.db.execute(
+                "UPDATE users SET status = 'revoked' WHERE id = ?",
+                (user_id,),
+            )
+            self.db.execute(
+                "UPDATE subscriptions SET status = 'revoked',"
+                " revoked_at = ? WHERE user_id = ? AND status = 'live'",
+                (t, user_id),
+            )
+            self.db.execute(
+                "UPDATE invites SET status = 'revoked',"
+                " revoked_at = ? WHERE owner_id = ? AND status = 'live'",
+                (t, user_id),
+            )
+            self._event("user_revoked", {"user_id": user_id})
+            self.db.commit()
+            return 200, {"user": self._user_dict(user_id)}
+
+    def revoke_edge(self, edge_id):
+        """Marks an edge revoked in the inventory and writes the
+        audit event. This is the panel half of the captured-edge
+        story: the state flip and the record. Physically failing
+        traffic over to a fresh edge is the rotation machinery
+        (stage 8); this method does not pretend to do it."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such edge"}
+            self.db.execute(
+                "UPDATE edges SET status = 'revoked' WHERE id = ?",
+                (edge_id,),
+            )
+            self._event("edge_revoked", {"edge_id": edge_id})
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM edges WHERE id = ?", (edge_id,)
+            ).fetchone()
+            return 200, {"edge": dict(row)}
+
+    def list_users(self):
+        """The panel's user table: every account with its place in
+        the tree. No link tokens and no credentials — the panel
+        revokes and resets through the dedicated endpoints; it never
+        needs to see a live link."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, parent_id, display_name, telegram_id,"
+                " user_code, segment, is_public_root, status,"
+                " created_at FROM users ORDER BY id"
+            ).fetchall()
+            return 200, {"users": [dict(r) for r in rows]}
+
+    def check_updates(self):
+        """One watchman pass: ask GitHub for the newest release of
+        each engine and remember the answer. A failed fetch is
+        recorded as an error on that engine, never raised — the
+        panel must be able to show 'the check itself failed'."""
+        results = {}
+        for engine, repo in ENGINE_REPOS.items():
+            try:
+                rel = self._release_fetcher(repo)
+                results[engine] = {
+                    "latest": rel.get("tag", ""),
+                    "url": rel.get("url", ""),
+                    "checked_at": now(),
+                    "error": None,
+                }
+            except Exception as e:  # network, JSON, rate limit...
+                results[engine] = {
+                    "latest": None,
+                    "url": "",
+                    "checked_at": now(),
+                    "error": str(e)[:200],
+                }
+        with self.lock:
+            self._updates = results
+            self._event("update_check", {
+                e: (r["latest"] if r["error"] is None else "error")
+                for e, r in results.items()
+            })
+            self.db.commit()
+        return 200, self._updates_view()
+
+    def _updates_view(self):
+        """Watchman state joined with what the fleet actually runs:
+        each node's latest heartbeat carries its engine and version.
+        Caller does not need the lock for the heartbeat scan (it
+        takes it itself); keep calls outside other locked sections.
+        """
+        with self.lock:
+            running = {}
+            for r in self.db.execute(
+                "SELECT payload FROM events"
+                " WHERE kind = 'node_heartbeat' ORDER BY ts DESC"
+                " LIMIT 500"
+            ).fetchall():
+                p = json.loads(r["payload"])
+                name = p.get("node")
+                if name is not None and name not in running:
+                    running[name] = {
+                        "engine": p.get("engine"),
+                        "version": p.get("engine_version"),
+                    }
+            updates = dict(self._updates)
+        engines = {}
+        for engine in ENGINE_REPOS:
+            info = updates.get(engine) or {
+                "latest": None, "url": "", "checked_at": None,
+                "error": None,
+            }
+            nodes = [
+                {"node": name, "version": r["version"]}
+                for name, r in sorted(running.items())
+                if r["engine"] == engine
+            ]
+            available = bool(
+                info["latest"]
+                and any(n["version"] and n["version"] != info["latest"]
+                        for n in nodes)
+            )
+            engines[engine] = {**info, "running": nodes,
+                               "update_available": available}
+        return {"engines": engines}
+
+    def updates_status(self):
+        return 200, self._updates_view()
+
+    def admin_stats(self):
+        """One read for the whole dashboard: users and tree growth,
+        nodes with their last heartbeat, edges, the last day's event
+        volume and error count, and the cost summary. Error events
+        are kinds whose name carries 'error' or 'fail' — the core
+        logs few today, and the definition is deliberately simple so
+        the number can never quietly flatter us."""
+        with self.lock:
+            t = now()
+            day = 86400.0
+            users_total = self.db.execute(
+                "SELECT COUNT(*) AS c FROM users"
+            ).fetchone()["c"]
+            users_active = self.db.execute(
+                "SELECT COUNT(*) AS c FROM users"
+                " WHERE status = 'active'"
+            ).fetchone()["c"]
+            by_segment = {
+                r["segment"]: r["c"]
+                for r in self.db.execute(
+                    "SELECT segment, COUNT(*) AS c FROM users"
+                    " GROUP BY segment"
+                ).fetchall()
+            }
+            growth = [
+                {"date": r["d"], "signups": r["c"]}
+                for r in self.db.execute(
+                    "SELECT date(created_at, 'unixepoch') AS d,"
+                    " COUNT(*) AS c FROM users"
+                    " WHERE created_at >= ? GROUP BY d ORDER BY d",
+                    (t - 14 * day,),
+                ).fetchall()
+            ]
+            # Inlined rather than via list_nodes()/list_edges():
+            # the core lock is a plain Lock, not re-entrant.
+            node_rows = self.db.execute(
+                "SELECT * FROM nodes ORDER BY id"
+            ).fetchall()
+            last_beat = {}
+            for r in self.db.execute(
+                "SELECT ts, payload FROM events"
+                " WHERE kind = 'node_heartbeat' ORDER BY ts DESC"
+                " LIMIT 500"
+            ).fetchall():
+                name = json.loads(r["payload"]).get("node")
+                if name is not None and name not in last_beat:
+                    last_beat[name] = r["ts"]
+            nodes = [
+                {**dict(n), "last_heartbeat": last_beat.get(n["name"])}
+                for n in node_rows
+            ]
+            edge_rows = self.db.execute(
+                "SELECT * FROM edges ORDER BY id"
+            ).fetchall()
+            events_24h = self.db.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE ts >= ?",
+                (t - day,),
+            ).fetchone()["c"]
+            error_events_24h = self.db.execute(
+                "SELECT COUNT(*) AS c FROM events WHERE ts >= ?"
+                " AND (kind LIKE '%error%' OR kind LIKE '%fail%')",
+                (t - day,),
+            ).fetchone()["c"]
+            return 200, {
+                "users": {
+                    "total": users_total,
+                    "active": users_active,
+                    "by_segment": by_segment,
+                    "growth_14d": growth,
+                },
+                "nodes": nodes,
+                "edges": [dict(r) for r in edge_rows],
+                "events": {
+                    "last_24h": events_24h,
+                    "errors_last_24h": error_events_24h,
+                },
+                "costs": self._cost_summary(),
             }
 
 
@@ -1145,6 +1483,18 @@ def make_handler(core, api_tokens):
             if parts == ["events"]:
                 code, obj = core.list_events()
                 return self._send(code, obj)
+            if parts == ["admin", "stats"]:
+                code, obj = core.admin_stats()
+                return self._send(code, obj)
+            if parts == ["admin", "costs"]:
+                code, obj = core.list_costs()
+                return self._send(code, obj)
+            if parts == ["admin", "users"]:
+                code, obj = core.list_users()
+                return self._send(code, obj)
+            if parts == ["admin", "updates"]:
+                code, obj = core.updates_status()
+                return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
@@ -1193,6 +1543,36 @@ def make_handler(core, api_tokens):
                 if not isinstance(engine, str):
                     return self._send(400, {"error": "engine required"})
                 code, obj = core.set_node_engine(int(parts[1]), engine)
+                return self._send(code, obj)
+            if path == "/admin/updates/check":
+                code, obj = core.check_updates()
+                return self._send(code, obj)
+            if path == "/admin/costs":
+                code, obj = core.add_cost(
+                    body.get("label"),
+                    body.get("amount_eur"),
+                    body.get("period", "monthly"),
+                    body.get("renewal_date"),
+                    body.get("node_id"),
+                )
+                return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "admin"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+                and parts[3] == "revoke"
+            ):
+                code, obj = core.revoke_user(int(parts[2]))
+                return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "admin"
+                and parts[1] == "edges"
+                and parts[2].isdigit()
+                and parts[3] == "revoke"
+            ):
+                code, obj = core.revoke_edge(int(parts[2]))
                 return self._send(code, obj)
             if path == "/admin/roots":
                 name = body.get("display_name")
@@ -1287,7 +1667,12 @@ def make_handler(core, api_tokens):
                     return self._send(
                         400, {"error": "engine must be a string"}
                     )
-                code, obj = core.node_heartbeat(name, engine)
+                version = body.get("engine_version")
+                if version is not None and not isinstance(version, str):
+                    return self._send(
+                        400, {"error": "engine_version must be a string"}
+                    )
+                code, obj = core.node_heartbeat(name, engine, version)
                 return self._send(code, obj)
             if path in ("/subscriptions/reset", "/invites/reset"):
                 user_id = body.get("user_id")
@@ -1313,10 +1698,33 @@ def main():
     bot_token = os.environ.get("J4M_CORE_BOT_TOKEN")
     if bot_token:
         api_tokens.add(bot_token)
+    # The panel (stage 7) holds a credential of its own for the same
+    # reason: revoking the panel must not disturb the bot or the
+    # node agents.
+    panel_token = os.environ.get("J4M_CORE_PANEL_TOKEN")
+    if panel_token:
+        api_tokens.add(panel_token)
     db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))
     core = Core(db_path)
+    # The update watchman's automatic pass (stage 7). Off unless the
+    # deployment asks for it: J4M_UPDATE_WATCH_HOURS=6 checks GitHub
+    # every six hours, the first one a minute after boot. The manual
+    # check through the panel works either way. Judgement about an
+    # update — switch, wait, ignore — stays with a human; this only
+    # watches.
+    watch_hours = float(os.environ.get("J4M_UPDATE_WATCH_HOURS", "0"))
+    if watch_hours > 0:
+        def _watch():
+            time.sleep(60)
+            while True:
+                try:
+                    core.check_updates()
+                except Exception:
+                    pass  # a failed pass is recorded by the checker
+                time.sleep(watch_hours * 3600)
+        threading.Thread(target=_watch, daemon=True).start()
     server = ThreadingHTTPServer((host, port), make_handler(core, api_tokens))
     print(f"J4M core listening on {host}:{port} (db: {db_path})")
     server.serve_forever()

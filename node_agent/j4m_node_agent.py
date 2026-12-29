@@ -49,6 +49,7 @@ Environment:
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -105,6 +106,41 @@ def engine_run_cmd(engine, path):
     if engine == ENGINE_XRAY:
         return [XRAY_BIN, "run", "-c", path]
     return [SINGBOX_BIN, "run", "-c", path]
+
+
+_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_version_cache = {}
+
+
+def parse_engine_version(output):
+    """The version out of an engine's `version` banner: sing-box
+    prints 'sing-box version 1.14.12', xray prints 'Xray 26.12.22
+    (...)'. Both carry exactly one dotted triple; the first one is
+    the version. Returns None when there is none."""
+    m = _VERSION_RE.search(output or "")
+    return m.group(0) if m else None
+
+
+def engine_version(engine):
+    """The running engine's version, asked from its own binary once
+    per agent run (a binary swap means an agent restart anyway) and
+    cached. The core's update watchman compares this against the
+    newest GitHub release. Any failure reads as 'unknown' — a
+    missing version must never disturb the node."""
+    if engine in _version_cache:
+        return _version_cache[engine]
+    binary = XRAY_BIN if engine == ENGINE_XRAY else SINGBOX_BIN
+    version = None
+    try:
+        out = subprocess.run(
+            [binary, "version"], capture_output=True, text=True,
+            timeout=10,
+        )
+        version = parse_engine_version(out.stdout + out.stderr)
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    _version_cache[engine] = version
+    return version
 
 
 def log(msg):
@@ -385,6 +421,9 @@ def main():
             body = {"node": NODE_NAME}
             if manager.name:
                 body["engine"] = manager.name
+                version = engine_version(manager.name)
+                if version:
+                    body["engine_version"] = version
             try:
                 core_request("POST", "/nodes/heartbeat", body)
             except (urllib.error.URLError, OSError) as e:

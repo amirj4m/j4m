@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the J4M admin panel (stage 7).
+
+Boots the real core and the real panel on local ports, then drives
+the panel over HTTP the way the operator's browser will: log in,
+read the dashboard, add a cost until the EUR 50 alarm shows, revoke
+a user and watch the core agree. Standard library only:
+    python3 -m unittest panel.tests.test_panel -v
+"""
+
+import http.cookiejar
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+REPO_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+CORE_PY = os.path.join(REPO_ROOT, "core", "j4m_core.py")
+PANEL_PY = os.path.join(REPO_ROOT, "panel", "j4m_panel.py")
+# Test-only values, never real secrets.
+CORE_TOKEN = "throwaway-core-token"
+PANEL_TOKEN = "throwaway-panel-token"
+PANEL_PASSWORD = "throwaway-panel-password"
+EDGE_HOST = "edge1.example.invalid"
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def wait_up(url, proc, label):
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, timeout=5):
+                return
+        except urllib.error.HTTPError:
+            return  # any HTTP answer means the server is up
+        except OSError:
+            if proc.poll() is not None:
+                out = proc.stdout.read().decode()
+                raise RuntimeError(f"{label} exited early:\n{out}")
+            time.sleep(0.1)
+    raise RuntimeError(f"{label} did not come up in time")
+
+
+class PanelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.core_port = free_port()
+        cls.panel_port = free_port()
+        cls.core_base = f"http://127.0.0.1:{cls.core_port}"
+        cls.panel_base = f"http://127.0.0.1:{cls.panel_port}"
+        core_env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=CORE_TOKEN,
+            J4M_CORE_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_CORE_DB=os.path.join(cls.tmp.name, "test-core.db"),
+            J4M_CORE_PORT=str(cls.core_port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT="11443",
+            J4M_EDGE_HYSTERIA2_PORT="11443",
+            J4M_EDGE_TUIC_PORT="11843",
+            J4M_NODE_VLESS_PORT="10443",
+            J4M_NODE_HYSTERIA2_PORT="10443",
+            J4M_NODE_TUIC_PORT="10843",
+            J4M_REALITY_PUBLIC_KEY=
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            J4M_REALITY_SHORT_ID="0123456789abcdef",
+            J4M_REALITY_SERVER_NAME="www.example.com",
+        )
+        cls.core_proc = subprocess.Popen(
+            [sys.executable, CORE_PY], env=core_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        wait_up(cls.core_base + "/health", cls.core_proc, "core")
+        panel_env = dict(
+            os.environ,
+            J4M_PANEL_CORE_URL=cls.core_base,
+            J4M_PANEL_TOKEN=PANEL_TOKEN,
+            J4M_PANEL_PASSWORD=PANEL_PASSWORD,
+            J4M_PANEL_PORT=str(cls.panel_port),
+        )
+        cls.panel_proc = subprocess.Popen(
+            [sys.executable, PANEL_PY], env=panel_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        wait_up(cls.panel_base + "/login", cls.panel_proc, "panel")
+
+    @classmethod
+    def tearDownClass(cls):
+        for proc in (cls.panel_proc, cls.core_proc):
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        cls.tmp.cleanup()
+
+    # -- helpers ------------------------------------------------------
+    def core_call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.core_base + path, data=data,
+                                     method=method)
+        req.add_header("Authorization", f"Bearer {CORE_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def browser(self):
+        jar = http.cookiejar.CookieJar()
+        return urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar))
+
+    def login(self, opener):
+        data = f"password={PANEL_PASSWORD}".encode()
+        req = urllib.request.Request(self.panel_base + "/login",
+                                     data=data, method="POST")
+        with opener.open(req, timeout=5) as resp:
+            return resp.status, resp.read().decode()
+
+    def get(self, opener, path):
+        req = urllib.request.Request(self.panel_base + path)
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def post(self, opener, path, fields):
+        data = "&".join(f"{k}={v}" for k, v in fields.items()).encode()
+        req = urllib.request.Request(self.panel_base + path, data=data,
+                                     method="POST")
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    # -- tests --------------------------------------------------------
+    def test_login_required_and_wrong_password_rejected(self):
+        opener = self.browser()
+        code, body = self.get(opener, "/")
+        self.assertIn("Log in", body)  # bounced to the login page
+        data = "password=not-the-password".encode()
+        req = urllib.request.Request(self.panel_base + "/login",
+                                     data=data, method="POST")
+        try:
+            with opener.open(req, timeout=5) as resp:
+                code, body = resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            code, body = e.code, e.read().decode()
+        self.assertEqual(code, 403)
+        self.assertIn("Wrong password", body)
+
+    def test_dashboard_and_cost_alarm(self):
+        opener = self.browser()
+        code, _ = self.login(opener)
+        self.assertEqual(code, 200)
+        code, body = self.get(opener, "/")
+        self.assertEqual(code, 200)
+        self.assertIn("Dashboard", body)
+        self.assertNotIn("COST ALARM", body)
+        # A EUR 60 monthly cost crosses the line; the dashboard must
+        # show the alarm on the next read.
+        code, _ = self.post(opener, "/costs", {
+            "label": "big box", "amount_eur": "60",
+            "period": "monthly", "renewal_date": "", "node_id": ""})
+        self.assertEqual(code, 200)
+        code, body = self.get(opener, "/")
+        self.assertIn("COST ALARM", body)
+        code, body = self.get(opener, "/costs")
+        self.assertIn("big box", body)
+
+    def test_updates_page(self):
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/updates")
+        self.assertEqual(code, 200)
+        self.assertIn("singbox", body)
+        self.assertIn("xray", body)
+        self.assertIn("not checked yet", body)
+        self.assertIn("Check now", body)
+
+    def test_revoke_user_through_panel(self):
+        code, root = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Panel Victim"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/users")
+        self.assertEqual(code, 200)
+        self.assertIn("Panel Victim", body)
+        code, _ = self.post(opener, f"/users/{user_id}/revoke", {})
+        self.assertEqual(code, 200)
+        code, obj = self.core_call("GET", f"/users/{user_id}")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["status"], "revoked")
+
+
+if __name__ == "__main__":
+    unittest.main()
