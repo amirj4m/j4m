@@ -152,6 +152,27 @@ Detection and rotation routes (stage 8):
                             verdict and role, the per-segment active
                             assignment, and node last-heartbeats.
 
+Suspicion flags (stage 9, pulled forward at the owner's order of
+29 Dec 2026): a flag is a watch marker on a user, nothing more.
+The ladder is normal → flagged → revoked: flagging changes nothing
+about a user's access, links or rendering — the account works
+exactly as before — it only tells the operator "watch this one"
+and records why. Deleting a user was considered and rejected: it
+would break the tree and erase the very evidence an investigation
+reads. Revocation stays the only kill switch.
+
+    POST /admin/users/{id}/flag    {"reason": "..."} — set the flag
+                            (reason required, non-empty); writes a
+                            user_flagged audit event with the reason.
+    POST /admin/users/{id}/unflag  clear the flag; writes a
+                            user_unflagged audit event.
+    GET  /admin/users       every user dict now also carries
+                            flagged, flag_reason and flagged_at,
+                            plus a "signals" summary (children count,
+                            reset count, concurrency strikes, last
+                            connection activity) for the panel's
+                            flagged view.
+
 Engine toggle (stage 6):
 
     POST /nodes/{id}/engine  {"engine": "singbox"|"xray"} — set the
@@ -306,6 +327,9 @@ CREATE TABLE IF NOT EXISTS users (
     user_code TEXT,
     segment TEXT NOT NULL DEFAULT 'green',
     is_public_root INTEGER NOT NULL DEFAULT 0,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    flag_reason TEXT,
+    flagged_at REAL,
     status TEXT NOT NULL DEFAULT 'active',
     door_tcp INTEGER,
     door_hy2 INTEGER,
@@ -529,6 +553,10 @@ class Core:
         every config in the wild gains its owner's code. Like
         telegram_id, uniqueness rides on a unique index (SQLite
         cannot add a UNIQUE column to an existing table).
+
+        Stage 9 (pulled forward) added users.flagged, flag_reason
+        and flagged_at — the suspicion watch marker. Plain columns,
+        default unflagged; no backfill, no data touched.
         """
         cols = [
             r["name"]
@@ -551,6 +579,22 @@ class Core:
             self.db.execute(
                 "ALTER TABLE users ADD COLUMN is_public_root INTEGER"
                 " NOT NULL DEFAULT 0"
+            )
+        # Stage 9 (pulled forward, 29 Dec 2026): the suspicion flag.
+        # flagged / flag_reason / flagged_at — a watch marker only;
+        # existing users all start unflagged, data untouched.
+        if "flagged" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN flagged INTEGER"
+                " NOT NULL DEFAULT 0"
+            )
+        if "flag_reason" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN flag_reason TEXT"
+            )
+        if "flagged_at" not in cols:
+            self.db.execute(
+                "ALTER TABLE users ADD COLUMN flagged_at REAL"
             )
         # The public root is the YELLOW root (owner's ruling,
         # 28 Dec 2026): stage 6.5 minted it with the default green
@@ -1863,6 +1907,52 @@ class Core:
             self.db.commit()
             return 200, {"user": self._user_dict(user_id)}
 
+    def flag_user(self, user_id, reason):
+        """Set the suspicion flag on one user (stage 9, pulled
+        forward). A watch marker only: status, links, credentials
+        and rendering are untouched — the account works exactly as
+        before. The reason is required: a flag without a stated
+        reason is an accusation nobody can later audit, so it is
+        refused. Re-flagging an already flagged user updates the
+        reason and the timestamp, and writes a fresh event."""
+        if not isinstance(reason, str) or not reason.strip():
+            return 400, {"error": "reason required"}
+        reason = reason.strip()
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such user"}
+            self.db.execute(
+                "UPDATE users SET flagged = 1, flag_reason = ?,"
+                " flagged_at = ? WHERE id = ?",
+                (reason, now(), user_id),
+            )
+            self._event("user_flagged",
+                        {"user_id": user_id, "reason": reason})
+            self.db.commit()
+            return 200, {"user": self._user_dict(user_id)}
+
+    def unflag_user(self, user_id):
+        """Clear the suspicion flag: the watch ends, the audit
+        trail (the user_flagged event and its reason) stays in the
+        event log where it belongs."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such user"}
+            self.db.execute(
+                "UPDATE users SET flagged = 0, flag_reason = NULL,"
+                " flagged_at = NULL WHERE id = ?",
+                (user_id,),
+            )
+            self._event("user_unflagged", {"user_id": user_id})
+            self.db.commit()
+            return 200, {"user": self._user_dict(user_id)}
+
     def rotate_credentials(self, user_id, reason):
         """Fresh engine credentials for one user, replacing the old
         ones in the same row. This is the one operation that kills
@@ -2038,18 +2128,73 @@ class Core:
             ).fetchone()
             return 200, {"edge": dict(row)}
 
+    def _user_signals(self, rows):
+        """The per-user signal summary the panel's flagged view
+        reads (stage 9): how many children hang under the user, how
+        often their links/credentials were reset, how many
+        concurrency strikes they carry, and when a connection last
+        arrived on one of their doors. All of it is read from data
+        the core already keeps — the event log and the door
+        attribution window. Caller holds the lock."""
+        children = {}
+        for r in self.db.execute(
+            "SELECT parent_id, COUNT(*) AS c FROM users"
+            " WHERE parent_id IS NOT NULL GROUP BY parent_id"
+        ).fetchall():
+            children[r["parent_id"]] = r["c"]
+        resets = {}
+        strikes = {}
+        for r in self.db.execute(
+            "SELECT kind, payload FROM events WHERE kind IN"
+            " ('subscription_reset', 'invite_reset',"
+            " 'credentials_rotated', 'concurrent_breach')"
+        ).fetchall():
+            uid = json.loads(r["payload"]).get("user_id")
+            if uid is None:
+                continue
+            if r["kind"] == "concurrent_breach":
+                strikes[uid] = strikes.get(uid, 0) + 1
+            else:
+                resets[uid] = resets.get(uid, 0) + 1
+        signals = {}
+        for row in rows:
+            last = None
+            for door in (row["door_tcp"], row["door_hy2"],
+                         row["door_tuic"]):
+                for _ip, ts in self._door_conns.get(door, []):
+                    if last is None or ts > last:
+                        last = ts
+            signals[row["id"]] = {
+                "children": children.get(row["id"], 0),
+                "resets": resets.get(row["id"], 0),
+                "strikes": strikes.get(row["id"], 0),
+                "last_activity": last,
+            }
+        return signals
+
     def list_users(self):
         """The panel's user table: every account with its place in
-        the tree. No link tokens and no credentials — the panel
-        revokes and resets through the dedicated endpoints; it never
-        needs to see a live link."""
+        the tree, its suspicion flag, and its signal summary. No
+        link tokens and no credentials — the panel revokes and
+        resets through the dedicated endpoints; it never needs to
+        see a live link."""
         with self.lock:
             rows = self.db.execute(
                 "SELECT id, parent_id, display_name, telegram_id,"
                 " user_code, segment, is_public_root, status,"
-                " created_at FROM users ORDER BY id"
+                " flagged, flag_reason, flagged_at, door_tcp,"
+                " door_hy2, door_tuic, created_at FROM users"
+                " ORDER BY id"
             ).fetchall()
-            return 200, {"users": [dict(r) for r in rows]}
+            signals = self._user_signals(rows)
+            users = []
+            for r in rows:
+                u = dict(r)
+                for door_col in ("door_tcp", "door_hy2", "door_tuic"):
+                    u.pop(door_col, None)
+                u["signals"] = signals[r["id"]]
+                users.append(u)
+            return 200, {"users": users}
 
     def check_updates(self):
         """One watchman pass: ask GitHub for the newest release of
@@ -2565,6 +2710,25 @@ def make_handler(core, api_tokens, eye_token=None):
                 and parts[3] == "revoke"
             ):
                 code, obj = core.revoke_user(int(parts[2]))
+                return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "admin"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+                and parts[3] == "flag"
+            ):
+                code, obj = core.flag_user(
+                    int(parts[2]), body.get("reason"))
+                return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "admin"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+                and parts[3] == "unflag"
+            ):
+                code, obj = core.unflag_user(int(parts[2]))
                 return self._send(code, obj)
             if (
                 len(parts) == 4
