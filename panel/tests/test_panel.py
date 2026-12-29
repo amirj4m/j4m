@@ -276,5 +276,56 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(obj["user"]["status"], "revoked")
 
 
+    def test_flagged_view_and_panel_flag_actions(self):
+        # Two users: one flagged through the core API, one left
+        # alone. The flagged view must show the first with its
+        # reason and must not show the second at all.
+        code, watched = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Watched User"})
+        self.assertEqual(code, 201, watched)
+        watched_id = watched["user"]["id"]
+        code, plain = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Plain User"})
+        self.assertEqual(code, 201, plain)
+        plain_id = plain["user"]["id"]
+        code, obj = self.core_call(
+            "POST", f"/admin/users/{watched_id}/flag",
+            {"reason": "reset right after a burn"})
+        self.assertEqual(code, 200, obj)
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/flagged")
+        self.assertEqual(code, 200)
+        self.assertIn("Watched User", body)
+        self.assertIn("reset right after a burn", body)
+        self.assertNotIn("Plain User", body)
+        # The users list carries the marker and the reason too.
+        code, body = self.get(opener, "/users")
+        self.assertEqual(code, 200)
+        self.assertIn("FLAGGED", body)
+        # Flagging from the panel itself: the form on the users
+        # page posts a reason to the core.
+        code, _ = self.post(opener, f"/users/{plain_id}/flag",
+                            {"reason": "worth-a-look"})
+        self.assertEqual(code, 200)
+        code, body = self.get(opener, "/flagged")
+        self.assertIn("Plain User", body)
+        self.assertIn("worth-a-look", body)
+        # Unflagging from the flagged view takes the user off it,
+        # and the flag costs them nothing: still active.
+        code, _ = self.post(opener, f"/users/{plain_id}/unflag",
+                            {"next": "/flagged"})
+        self.assertEqual(code, 200)
+        code, body = self.get(opener, "/flagged")
+        self.assertNotIn("Plain User", body)
+        code, obj = self.core_call("GET", f"/users/{plain_id}")
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["user"]["status"], "active")
+        self.assertEqual(obj["user"]["flagged"], 0)
+        # The flagged page sits behind the login like every other.
+        code, body = self.get(self.browser(), "/flagged")
+        self.assertIn("Log in", body)
+
+
 if __name__ == "__main__":
     unittest.main()

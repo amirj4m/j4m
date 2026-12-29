@@ -3,7 +3,12 @@
 
 A small server-rendered web UI for the operator: the stats dashboard
 (users, tree growth, per-node load, error rate), the node cost ledger
-with its EUR 50 alarm, and the revoke/reset controls.
+with its EUR 50 alarm, and the revoke/reset controls. It also carries
+the suspicion-flag view (stage 9, pulled forward at the owner's order
+of 29 Dec 2026): flagged users with their reason and signal summary,
+where the operator — a human, never the machinery — decides between
+unflagging and revoking. There is no delete: the tree and the
+evidence stay.
 
 The panel owns nothing. It holds no database and no state beyond the
 operator's login session; every number it shows is read from the
@@ -117,6 +122,13 @@ class CoreClient:
     def revoke_user(self, user_id):
         return self.call("POST", f"/admin/users/{user_id}/revoke")
 
+    def flag_user(self, user_id, reason):
+        return self.call("POST", f"/admin/users/{user_id}/flag",
+                         {"reason": reason})
+
+    def unflag_user(self, user_id):
+        return self.call("POST", f"/admin/users/{user_id}/unflag")
+
     def revoke_edge(self, edge_id):
         return self.call("POST", f"/admin/edges/{edge_id}/revoke")
 
@@ -146,6 +158,7 @@ th, td { border: 1px solid #ccc; padding: .35rem .6rem;
 .err { background: #fdecea; padding: .8rem 1rem; border-radius: .5rem; }
 button { cursor: pointer; }
 .revoked { color: #b00020; font-weight: 600; }
+.flagged { color: #b26a00; font-weight: 600; }
 input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
 """
 
@@ -153,6 +166,7 @@ input, select { padding: .3rem; margin: .15rem .4rem .15rem 0; }
 def page(title, body, nav=True):
     nav_html = (
         '<nav><a href="/">Dashboard</a><a href="/users">Users</a>'
+        '<a href="/flagged">Flagged</a>'
         '<a href="/edges">Edges</a>'
         '<a href="/costs">Costs</a><a href="/updates">Updates</a>'
         '<form method="post" action="/logout" style="display:inline">'
@@ -401,37 +415,112 @@ def dashboard_page(stats, live=None, fleet=None):
     return page("Dashboard", body)
 
 
-def users_page(users):
+def _revoke_form(user_id, label="Revoke"):
+    return (
+        f'<form method="post" action="/users/{user_id}/revoke" '
+        'onsubmit="return confirm('
+        "'Revoke this user? Both links die immediately.')"
+        f'"><button type="submit">{label}</button></form>'
+    )
+
+
+def _unflag_form(user_id, next_path):
+    return (
+        f'<form method="post" action="/users/{user_id}/unflag">'
+        f'<input type="hidden" name="next" value="{next_path}">'
+        '<button type="submit">Unflag</button></form>'
+    )
+
+
+def users_page(users, error=None):
     rows = ""
     for u in users:
-        action = ""
+        actions = []
         if u["status"] == "active":
-            action = (
-                f'<form method="post" action="/users/{u["id"]}/revoke" '
-                'onsubmit="return confirm('
-                "'Revoke this user? Both links die immediately.')"
-                '"><button type="submit">Revoke</button></form>'
+            actions.append(_revoke_form(u["id"]))
+        if u.get("flagged"):
+            actions.append(_unflag_form(u["id"], "/users"))
+        elif u["status"] == "active":
+            actions.append(
+                f'<form method="post" action="/users/{u["id"]}/flag">'
+                '<input name="reason" required size="14" '
+                'placeholder="reason">'
+                '<button type="submit">Flag</button></form>'
             )
         status = (
             '<span class="revoked">revoked</span>'
             if u["status"] == "revoked" else esc(u["status"])
         )
+        if u.get("flagged"):
+            status += (
+                ' <span class="flagged">⚑ FLAGGED</span>'
+                f'<br>{esc(u.get("flag_reason") or "")}'
+            )
         rows += (
             f'<tr><td>{u["id"]}</td><td>{esc(u["display_name"])}</td>'
             f'<td>{esc(u["user_code"] or "")}</td>'
             f'<td>{esc(u["segment"])}</td>'
             f'<td>{esc(u["parent_id"] or "")}</td>'
             f"<td>{status}</td><td>{fmt_date(u['created_at'])}</td>"
-            f"<td>{action}</td></tr>"
+            f"<td>{''.join(actions)}</td></tr>"
         )
     if not rows:
         rows = '<tr><td colspan="8">no users yet</td></tr>'
+    err = f'<p class="err">{esc(error)}</p>' if error else ""
     body = (
-        "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
+        err
+        + "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
         "<th>Parent</th><th>Status</th><th>Created</th><th></th></tr>"
         + rows + "</table>"
     )
     return page("Users", body)
+
+
+def flagged_page(users):
+    """The suspicion-flag view (stage 9, pulled forward): every
+    flagged user with the reason they were flagged, when, and the
+    signal summary the core keeps — children, resets, concurrency
+    strikes, last connection activity. The two decisions a human
+    can take here are Unflag (the watch ends) and Revoke (the
+    existing kill switch). Nothing here deletes anyone."""
+    now_ts = time.time()
+    rows = ""
+    for u in users:
+        if not u.get("flagged"):
+            continue
+        sig = u.get("signals") or {}
+        last = sig.get("last_activity")
+        last_txt = fmt_age(last, now_ts) if last else "never"
+        actions = _unflag_form(u["id"], "/flagged")
+        if u["status"] == "active":
+            actions += _revoke_form(u["id"])
+        rows += (
+            f'<tr><td>{esc(u["display_name"])}</td>'
+            f'<td>{esc(u["user_code"] or "")}</td>'
+            f'<td>{esc(u["segment"])}</td>'
+            f'<td>{esc(u.get("flag_reason") or "")}</td>'
+            f'<td>{fmt_date(u.get("flagged_at"))}</td>'
+            f'<td>{sig.get("children", 0)}</td>'
+            f'<td>{sig.get("resets", 0)}</td>'
+            f'<td>{sig.get("strikes", 0)}</td>'
+            f'<td>{last_txt}</td>'
+            f"<td>{actions}</td></tr>"
+        )
+    if not rows:
+        rows = ('<tr><td colspan="10">nobody is flagged — '
+                "the watch list is empty</td></tr>")
+    body = (
+        "<p>A flag is a watch marker only: a flagged user's access "
+        "is untouched. Unflag ends the watch; Revoke is the kill "
+        "switch. There is no delete — the tree and the evidence "
+        "stay.</p>"
+        "<table><tr><th>Name</th><th>Code</th><th>Zone</th>"
+        "<th>Reason</th><th>Flagged at</th><th>Children</th>"
+        "<th>Resets</th><th>Strikes</th><th>Last activity</th>"
+        "<th></th></tr>"
+        + rows + "</table>"
+    )
+    return page("Flagged", body)
 
 
 def costs_page(costs, summary, error=None):
@@ -627,6 +716,17 @@ def make_handler(core, password):
                         502, page("Error", '<p class="err">The core '
                                   "refused the user list.</p>"))
                 return self._send_html(200, users_page(obj["users"]))
+            if path == "/flagged":
+                result = self._core_or_down(core.users)
+                if result is None:
+                    return
+                code, obj = result
+                if code != 200:
+                    return self._send_html(
+                        502, page("Error", '<p class="err">The core '
+                                  "refused the user list.</p>"))
+                return self._send_html(
+                    200, flagged_page(obj["users"]))
             if path == "/updates":
                 result = self._core_or_down(core.updates)
                 if result is None:
@@ -714,6 +814,35 @@ def make_handler(core, password):
                 if result is None:
                     return
                 return self._redirect("/users")
+            if (len(parts) == 3 and parts[0] == "users"
+                    and parts[1].isdigit() and parts[2] == "flag"):
+                form = self._form()
+                reason = (form.get("reason") or "").strip()
+                if not reason:
+                    result = self._core_or_down(core.users)
+                    if result is None:
+                        return
+                    _, obj = result
+                    return self._send_html(
+                        400, users_page(
+                            obj["users"],
+                            error="A flag needs a reason."))
+                result = self._core_or_down(
+                    lambda: core.flag_user(int(parts[1]), reason))
+                if result is None:
+                    return
+                return self._redirect("/users")
+            if (len(parts) == 3 and parts[0] == "users"
+                    and parts[1].isdigit() and parts[2] == "unflag"):
+                form = self._form()
+                result = self._core_or_down(
+                    lambda: core.unflag_user(int(parts[1])))
+                if result is None:
+                    return
+                next_path = form.get("next")
+                if next_path not in ("/users", "/flagged"):
+                    next_path = "/users"
+                return self._redirect(next_path)
             if (len(parts) == 3 and parts[0] == "edges"
                     and parts[1].isdigit() and parts[2] == "revoke"):
                 result = self._core_or_down(
