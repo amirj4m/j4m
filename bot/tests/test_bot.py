@@ -480,6 +480,74 @@ class BotTest(unittest.TestCase):
             f"https://t.me/{BOT_USERNAME}?start=", text
         )
 
+    # -- stage 9: in-chat fresh-config delivery ----------------------
+    # The subscription update travels the edge address it hangs
+    # off; when that edge dies for a user, the update dies too.
+    # The «دریافت کانفیگ تازه» button is the second road: the core's
+    # current render, delivered inside the chat, plus the same
+    # subscription URL spelled on every live edge's address.
+
+    def fetch_bundle_lines(self, token):
+        import base64
+
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return (
+                base64.b64decode(resp.read().decode())
+                .decode()
+                .splitlines()
+            )
+
+    def test_menu_carries_fresh_configs_button(self):
+        root = self.make_root("Root SD0")
+        self.register_via_bot(3001, root["links"]["invite"])
+        self.assertIn("fresh", self.button_datas())
+
+    def test_fresh_configs_delivers_current_render_and_edge_url(self):
+        root = self.make_root("Root SD1")
+        _, links = self.register_via_bot(3002, root["links"]["invite"])
+        self.transport.clear()
+        self.bot.handle_update(self.cb(3002, "fresh"))
+        text = self.transport.all_text()
+        # Every config line the core currently serves for this user
+        # arrived in the chat, unchanged.
+        for line in self.fetch_bundle_lines(links["subscription"]):
+            self.assertIn(line, text)
+        # And the subscription URL spelled on the live edge's own
+        # address — the test core's seeded edge — same token.
+        self.assertIn(
+            "http://edge1.example.invalid"
+            f"/sub/{links['subscription']}",
+            text,
+        )
+
+    def test_fresh_configs_lists_every_live_edge(self):
+        root = self.make_root("Root SD2")
+        _, links = self.register_via_bot(3003, root["links"]["invite"])
+        code, edge = self.raw("POST", "/admin/edges", {
+            "name": "edge-two", "host": "edge2.example.invalid",
+            "vless_port": 443, "hysteria2_port": 443,
+            "tuic_port": 8443, "segment": "green", "role": "standby"})
+        self.assertIn(code, (200, 201), edge)
+        self.transport.clear()
+        self.bot.handle_update(self.cb(3003, "fresh"))
+        text = self.transport.all_text()
+        token = links["subscription"]
+        self.assertIn(f"http://edge1.example.invalid/sub/{token}", text)
+        self.assertIn(f"http://edge2.example.invalid/sub/{token}", text)
+
+    def test_fresh_configs_refused_for_stranger(self):
+        self.bot.handle_update(self.msg(3004, "/start"))
+        self.transport.clear()
+        self.bot.handle_update(self.cb(3004, "fresh"))
+        text = self.transport.all_text()
+        # Nothing for the unbound: the front-door question again,
+        # and no config of anyone's leaks into the chat.
+        self.assertIn("از طرف کسی معرفی شدی؟", text)
+        self.assertNotIn("vless://", text)
+        self.assertNotIn("/sub/", text)
+        self.assertIsNone(self.bot.core.telegram_state(3004))
+
     # -- the official channel introduction ----------------------------
 
     def channel_blocks(self):

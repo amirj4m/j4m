@@ -48,6 +48,16 @@ Telegram-facing routes (stage 5; used only by the bot):
                             user: a second bind attempt is a 409.
     GET  /telegram/users/{telegram_id} — the bound user's full state
                             (user row + both live links), or 404.
+    GET  /telegram/users/{telegram_id}/delivery — the bound user's
+                            CURRENT rendered config links (the very
+                            bundle /sub/ serves right now), their
+                            subscription token, and every live edge
+                            host (stage 9, sub-delivery fix): the
+                            bot delivers configs inside the chat, a
+                            channel no edge outage can close, and
+                            spells the same subscription URL on each
+                            edge's address, so an update never has
+                            to travel the one dead path again.
 
 Two zones (stage 6.5; design §۴.۱۳ — the owner's decision of
 28 Dec 2026): every user carries a segment label, "green" or
@@ -1270,6 +1280,62 @@ class Core:
                     ),
                 },
             }
+
+    def telegram_delivery(self, telegram_id):
+        """The bot's in-chat delivery payload for a bound user
+        (stage 9, sub-delivery fix): their CURRENT config links,
+        rendered by the very path /sub/ serves — so what the bot
+        hands over in the chat is exactly what a subscription fetch
+        would return this minute, against the CURRENT edge
+        assignment — plus their subscription token and every live
+        edge host, so the bot can spell the same subscription URL
+        on each edge's address.
+
+        Why this exists: a subscription URL hangs off ONE edge's
+        address, and an update travels that same address. When the
+        edge dies for a user, the update dies with it and rotated
+        configs can never arrive (proven live, 29 Dec 2026: the
+        user tapped update and got nothing, because the fetch
+        itself crossed the dead edge). Telegram is a second road
+        that no edge outage closes, and a subscription spelled on
+        every live edge's address keeps one working fetch path per
+        edge. 404 when the account is unbound."""
+        with self.lock:
+            user = self._user_by_telegram(telegram_id)
+            if user is None:
+                return 404, {"error": "telegram account not bound"}
+            token = self._live_token(
+                "subscriptions", "user_id", user["id"]
+            )
+            # The eye's live-edge rule, reused verbatim: a host to
+            # render on, status active, not burned. The segment's
+            # assigned (role 'active') edge sorts first; the rest
+            # follow by registration order.
+            rows = self.db.execute(
+                "SELECT name, host FROM edges"
+                " WHERE host IS NOT NULL AND status = 'active'"
+                " AND (role IS NULL OR role != 'burned')"
+                " ORDER BY (role = 'active') DESC, id"
+            ).fetchall()
+            edges = [
+                {"name": r["name"], "host": r["host"]} for r in rows
+            ]
+        configs = []
+        if token:
+            # Rendered outside the lock: get_subscription takes it
+            # itself. Same call, same bytes as GET /sub/{token}.
+            code, payload = self.get_subscription(token, "bundle")
+            if code == 200:
+                bundle = base64.b64decode(payload).decode()
+                configs = [
+                    line for line in bundle.splitlines() if line.strip()
+                ]
+        return 200, {
+            "user": user,
+            "subscription": token,
+            "configs": configs,
+            "edges": edges,
+        }
 
     def get_user(self, user_id):
         with self.lock:
@@ -2888,6 +2954,15 @@ def make_handler(core, api_tokens, eye_token=None):
                 and parts[2].isdigit()
             ):
                 code, obj = core.telegram_state(int(parts[2]))
+                return self._send(code, obj)
+            if (
+                len(parts) == 4
+                and parts[0] == "telegram"
+                and parts[1] == "users"
+                and parts[2].isdigit()
+                and parts[3] == "delivery"
+            ):
+                code, obj = core.telegram_delivery(int(parts[2]))
                 return self._send(code, obj)
             if len(parts) == 2 and parts[0] == "users" and parts[1].isdigit():
                 code, obj = core.get_user(int(parts[1]))
