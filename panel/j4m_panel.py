@@ -2,7 +2,10 @@
 """J4M admin panel (stage 7).
 
 A small server-rendered web UI for the operator: the stats dashboard
-(users, tree growth, per-node load, error rate), the node cost ledger
+(users, tree growth, per-node load, error rate), per-user data usage
+from the core's usage ledger (today and total, in readable units —
+the operator judges consumption by bytes, not by anyone's word),
+the node cost ledger
 with its EUR 50 alarm, and the revoke/reset controls. It also carries
 the suspicion-flag view (stage 9, pulled forward at the owner's order
 of 29 Dec 2026): flagged users with their reason and signal summary,
@@ -71,6 +74,19 @@ def fmt_date(ts):
     if ts is None:
         return ""
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts))
+
+
+def fmt_bytes(n):
+    """A byte count the operator can read at a glance: exact
+    under a kilobyte, one decimal above it (usage accounting)."""
+    n = int(n or 0)
+    if n < 1024:
+        return f"{n} B"
+    for unit, size in (("GB", 1024 ** 3), ("MB", 1024 ** 2),
+                       ("KB", 1024)):
+        if n >= size:
+            return f"{n / size:.1f} {unit}"
+    return f"{n} B"
 
 
 class CoreClient:
@@ -355,6 +371,12 @@ def dashboard_page(stats, live=None, fleet=None):
             f'{costs["monthly_recurring_eur"]:.2f} EUR/month '
             f'(alarm line: {costs["alarm_eur"]:.0f} EUR).</p>'
         )
+    usage = stats.get("usage") or {}
+    data_line = (
+        "<p>Data served today: "
+        f"↓ {fmt_bytes(usage.get('today_down', 0))} · "
+        f"↑ {fmt_bytes(usage.get('today_up', 0))}</p>"
+    )
     seg = users["by_segment"]
     cards = "".join([
         f'<div class="card"><div class="num">{users["total"]}</div>'
@@ -401,6 +423,7 @@ def dashboard_page(stats, live=None, fleet=None):
         edge_rows = '<tr><td colspan="4">no edges registered</td></tr>'
     body = (
         banner
+        + data_line
         + (live_section(live) if live else "")
         + (fleet_section(fleet) if fleet else "")
         + f'<div class="cards">{cards}</div>'
@@ -467,16 +490,24 @@ def users_page(users, error=None):
             # deliberately NOT the suspicion flag — idle users do
             # not belong on the flagged page.
             status += ' <span class="idle">بدون مصرف</span>'
+        ub = u.get("usage_bytes") or {}
+        usage_cell = (
+            f"today ↓ {fmt_bytes(ub.get('today_down', 0))}"
+            f" · ↑ {fmt_bytes(ub.get('today_up', 0))}"
+            f"<br>total ↓ {fmt_bytes(ub.get('total_down', 0))}"
+            f" · ↑ {fmt_bytes(ub.get('total_up', 0))}"
+        )
         rows += (
             f'<tr><td>{u["id"]}</td><td>{esc(u["display_name"])}</td>'
             f'<td>{esc(u["user_code"] or "")}</td>'
             f'<td>{esc(u["segment"])}</td>'
             f'<td>{esc(u["parent_id"] or "")}</td>'
-            f"<td>{status}</td><td>{fmt_date(u['created_at'])}</td>"
+            f"<td>{status}</td><td>{usage_cell}</td>"
+            f"<td>{fmt_date(u['created_at'])}</td>"
             f"<td>{''.join(actions)}</td></tr>"
         )
     if not rows:
-        rows = '<tr><td colspan="8">no users yet</td></tr>'
+        rows = '<tr><td colspan="9">no users yet</td></tr>'
     err = f'<p class="err">{esc(error)}</p>' if error else ""
     idle_line = (
         f"<p>{idle_count} idle (بدون مصرف) — registered over a day "
@@ -486,7 +517,8 @@ def users_page(users, error=None):
         err
         + idle_line
         + "<table><tr><th>ID</th><th>Name</th><th>Code</th><th>Zone</th>"
-        "<th>Parent</th><th>Status</th><th>Created</th><th></th></tr>"
+        "<th>Parent</th><th>Status</th><th>Usage</th><th>Created</th>"
+        "<th></th></tr>"
         + rows + "</table>"
     )
     return page("Users", body)

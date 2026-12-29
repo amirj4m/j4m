@@ -370,6 +370,44 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotIn("Idle User", body)
 
+    def test_usage_bytes_on_users_page_and_dashboard(self):
+        # Usage accounting: byte deltas reported on a user's doors
+        # show on the users page in readable units — today and
+        # total — and the dashboard carries the fleet's day.
+        code, root = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Data User"})
+        self.assertEqual(code, 201, root)
+        user = root["user"]
+        t = time.time()
+        code, obj = self.core_call("POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [],
+            "usage": [
+                {"door": user["door_tcp"], "up": 2_000_000,
+                 "down": 3_500_000, "ts": t},
+            ],
+        })
+        self.assertEqual(code, 200, obj)
+        # The core's own read agrees, in raw bytes.
+        code, obj = self.core_call("GET", "/admin/users")
+        self.assertEqual(code, 200, obj)
+        mine = [u for u in obj["users"] if u["id"] == user["id"]]
+        self.assertEqual(mine[0]["usage_bytes"], {
+            "today_up": 2_000_000, "today_down": 3_500_000,
+            "total_up": 2_000_000, "total_down": 3_500_000,
+        })
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/users")
+        self.assertEqual(code, 200)
+        self.assertIn("Data User", body)
+        # 3_500_000 B = 3.3 MB down, 2_000_000 B = 1.9 MB up.
+        self.assertIn("today ↓ 3.3 MB · ↑ 1.9 MB", body)
+        self.assertIn("total ↓ 3.3 MB · ↑ 1.9 MB", body)
+        code, body = self.get(opener, "/")
+        self.assertEqual(code, 200)
+        self.assertIn("Data served today: ↓ 3.3 MB · ↑ 1.9 MB", body)
+
 
 if __name__ == "__main__":
     unittest.main()
