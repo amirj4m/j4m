@@ -590,6 +590,103 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertIn("error", obj)
 
+    # -- stage 9: subscription delivery (the bot's second road) --------
+    # A subscription URL hangs off one edge's address, and an update
+    # travels that same address: when the edge dies for a user, the
+    # update dies with it (proven live, 29 Dec 2026). The delivery
+    # endpoint hands the bot the user's CURRENT render plus every
+    # live edge host, so the bot can deliver in-chat and spell the
+    # same subscription URL on each edge's address.
+
+    def bind_for_delivery(self, tid, root_name):
+        root = self.make_root(root_name)
+        code, obj = self.call(
+            "POST",
+            "/telegram/register",
+            {
+                "invite_token": root["links"]["invite"],
+                "telegram_id": tid,
+                "display_name": "Delivery User",
+            },
+        )
+        self.assertEqual(code, 201, obj)
+        return obj
+
+    def test_telegram_delivery_unknown_is_404(self):
+        code, obj = self.call("GET", "/telegram/users/987654322/delivery")
+        self.assertEqual(code, 404)
+        self.assertIn("error", obj)
+
+    def test_telegram_delivery_requires_auth(self):
+        code, _ = self.call_as(
+            "throwaway-garbage-token",
+            "GET",
+            "/telegram/users/910101/delivery",
+        )
+        self.assertEqual(code, 401)
+
+    def test_telegram_delivery_matches_the_live_render(self):
+        obj = self.bind_for_delivery(910101, "Root DL1")
+        token = obj["links"]["subscription"]
+        code, delivery = self.call_as(
+            BOT_TOKEN, "GET", "/telegram/users/910101/delivery"
+        )
+        self.assertEqual(code, 200, delivery)
+        self.assertEqual(delivery["user"]["id"], obj["user"]["id"])
+        self.assertEqual(delivery["subscription"], token)
+        # The configs are the core's current render, line for line:
+        # exactly what a subscription fetch serves right now.
+        code, bundle64 = self.fetch_sub(token)
+        self.assertEqual(code, 200)
+        self.assertTrue(delivery["configs"])
+        self.assertEqual(delivery["configs"], self.decode_bundle(bundle64))
+        # The seeded env edge is live, so its host is spelled out.
+        hosts = [e["host"] for e in delivery["edges"]]
+        self.assertIn(EDGE_HOST, hosts)
+
+    def test_telegram_delivery_spells_every_live_edge(self):
+        obj = self.bind_for_delivery(910102, "Root DL2")
+        token = obj["links"]["subscription"]
+        # A second live edge registers; the delivery must carry the
+        # SAME token's hosts — two fetch roads, one subscription.
+        code, edge = self.call("POST", "/admin/edges", {
+            "name": "edge-two", "host": "198.51.100.7",
+            "vless_port": 443, "hysteria2_port": 443,
+            "tuic_port": 8443, "segment": "green", "role": "standby"})
+        self.assertIn(code, (200, 201), edge)
+        code, delivery = self.call(
+            "GET", "/telegram/users/910102/delivery")
+        self.assertEqual(code, 200, delivery)
+        self.assertEqual(delivery["subscription"], token)
+        hosts = [e["host"] for e in delivery["edges"]]
+        self.assertIn(EDGE_HOST, hosts)
+        self.assertIn("198.51.100.7", hosts)
+
+    def test_telegram_delivery_follows_the_current_assignment(self):
+        # Promote a standby edge: the delivered configs must point
+        # at the NEW active edge — the delivery is the current
+        # render, never a cached one.
+        obj = self.bind_for_delivery(910103, "Root DL3")
+        token = obj["links"]["subscription"]
+        code, edge = self.call("POST", "/admin/edges", {
+            "name": "edge-three", "host": "203.0.113.9",
+            "vless_port": 443, "hysteria2_port": 443,
+            "tuic_port": 8443, "segment": "green", "role": "standby"})
+        self.assertIn(code, (200, 201), edge)
+        code, obj2 = self.call(
+            "POST", f"/admin/edges/{edge['edge']['id']}/role",
+            {"role": "active"})
+        self.assertEqual(code, 200, obj2)
+        code, delivery = self.call(
+            "GET", "/telegram/users/910103/delivery")
+        self.assertEqual(code, 200, delivery)
+        for link in delivery["configs"]:
+            self.assertIn("@203.0.113.9", link)
+        code, bundle64 = self.fetch_sub(token)
+        self.assertEqual(delivery["configs"], self.decode_bundle(bundle64))
+        # The segment's assigned edge sorts first in the list.
+        self.assertEqual(delivery["edges"][0]["host"], "203.0.113.9")
+
     # -- stage 6.5: two zones (green tree / yellow walk-ins) -------------
 
     def test_stage65_tree_users_are_green(self):
