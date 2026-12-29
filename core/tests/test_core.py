@@ -2234,6 +2234,14 @@ class Stage8Test(unittest.TestCase):
              "ts": time.time()},
             token = token)
 
+    def eye_as(self, name, reachable, eye_id):
+        return self.call(
+            "POST", "/eye/report",
+            {"edge": name, "reachable": reachable,
+             "latency_ms": 42 if reachable else None,
+             "ts": time.time(), "eye_id": eye_id},
+            token = EYE_TOKEN)
+
     # -- rotation ------------------------------------------------------
 
     def root_tokens(self):
@@ -2467,6 +2475,61 @@ class Stage8Test(unittest.TestCase):
     def test_eye_report_about_an_unknown_edge_is_refused(self):
         code, obj = self.eye("edge-never-heard-of", False)
         self.assertEqual(code, 404, obj)
+
+    def test_eye_witnesses_are_stored_per_eye(self):
+        # The real-phone fix: two phones witnessing the same edge
+        # keep separate rows — neither overwrites the other — while
+        # the edge-row aggregate keeps its old meaning (the latest
+        # report speaks), so verdicts are untouched.
+        self.heartbeat("edge-two-eyes")
+        code, _ = self.eye_as("edge-two-eyes", True, "eye-athens")
+        self.assertEqual(code, 200)
+        code, _ = self.eye_as("edge-two-eyes", False, "eye-iran")
+        self.assertEqual(code, 200)
+        view = self.edge_view("edge-two-eyes")
+        by_id = {w["eye_id"]: w for w in view["eyes"]}
+        self.assertEqual(set(by_id), {"eye-athens", "eye-iran"})
+        self.assertTrue(by_id["eye-athens"]["reachable"])
+        self.assertFalse(by_id["eye-iran"]["reachable"])
+        self.assertEqual(by_id["eye-athens"]["latency_ms"], 42.0)
+        # The aggregate still reflects the LAST report (iran's
+        # failure), exactly as the single-witness core behaved.
+        self.assertEqual(view["eye_reachable"], 0)
+        # A fresh report from athens updates only athens' row.
+        code, _ = self.eye_as("edge-two-eyes", True, "eye-athens")
+        self.assertEqual(code, 200)
+        view = self.edge_view("edge-two-eyes")
+        by_id = {w["eye_id"]: w for w in view["eyes"]}
+        self.assertEqual(len(by_id), 2)
+        self.assertTrue(by_id["eye-athens"]["reachable"])
+        self.assertFalse(by_id["eye-iran"]["reachable"])
+        self.assertEqual(view["eye_reachable"], 1)
+
+    def test_eye_report_without_eye_id_keeps_no_witness_row(self):
+        # The v1.0 app sends no eye_id: its reports still count
+        # toward the aggregate, and no per-eye row appears.
+        self.heartbeat("edge-anon-eye")
+        code, _ = self.eye("edge-anon-eye", True)
+        self.assertEqual(code, 200)
+        view = self.edge_view("edge-anon-eye")
+        self.assertEqual(view["eye_reachable"], 1)
+        self.assertEqual(view["eyes"], [])
+
+    def test_eye_report_rejects_a_bad_eye_id(self):
+        self.heartbeat("edge-bad-eye-id")
+        code, obj = self.call(
+            "POST", "/eye/report",
+            {"edge": "edge-bad-eye-id", "reachable": True,
+             "latency_ms": 42, "ts": time.time(), "eye_id": 123},
+            token = EYE_TOKEN)
+        self.assertEqual(code, 400, obj)
+        code, obj = self.call(
+            "POST", "/eye/report",
+            {"edge": "edge-bad-eye-id", "reachable": True,
+             "latency_ms": 42, "ts": time.time(),
+             "eye_id": "x" * 65},
+            token = EYE_TOKEN)
+        self.assertEqual(code, 400, obj)
 
     def eye_edges(self, token = EYE_TOKEN):
         return self.call("GET", "/eye/edges", token = token)

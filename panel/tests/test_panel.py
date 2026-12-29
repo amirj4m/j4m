@@ -268,6 +268,39 @@ class PanelTest(unittest.TestCase):
         code, body = self.get(self.browser(), "/edges")
         self.assertIn("Log in", body)
 
+    def test_edges_page_shows_each_eye_separately(self):
+        # The real-phone fix: two eyes witness one edge; the page
+        # shows each eye's own line under the aggregate, so a
+        # healthy eye cannot mask a failing one.
+        code, _ = self.core_call(
+            "POST", "/edges/heartbeat",
+            {"edge": "panel-two-eyes", "target_ok": True})
+        self.assertEqual(code, 200)
+        code, obj = self.core_call("POST", "/admin/edges", {
+            "name": "panel-two-eyes",
+            "host": "twoeyes.example.invalid",
+            "vless_port": 443, "hysteria2_port": 443,
+            "tuic_port": 8443, "segment": "green", "role": "standby"})
+        self.assertIn(code, (200, 201), obj)
+        code, _ = self.core_call(
+            "POST", "/eye/report",
+            {"edge": "panel-two-eyes", "reachable": True,
+             "latency_ms": 42, "eye_id": "eye-athens"},
+            token=EYE_TOKEN)
+        self.assertEqual(code, 200)
+        code, _ = self.core_call(
+            "POST", "/eye/report",
+            {"edge": "panel-two-eyes", "reachable": False,
+             "latency_ms": None, "eye_id": "eye-iran"},
+            token=EYE_TOKEN)
+        self.assertEqual(code, 200)
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/edges")
+        self.assertEqual(code, 200)
+        self.assertIn("eye eye-athens: reaches it (42.0 ms)", body)
+        self.assertIn("eye eye-iran: FAILING", body)
+
     def test_revoke_user_through_panel(self):
         code, root = self.core_call(
             "POST", "/admin/roots", {"display_name": "Panel Victim"})

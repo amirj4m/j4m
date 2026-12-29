@@ -577,6 +577,17 @@ def edges_page(fleet, nodes):
             eye = "FAILING — streak " \
                   f'{e.get("eye_fail_streak") or 0}, last ' \
                   + fmt_age(e.get("eye_ts"), now_ts)
+        # Each eye's own witness under the aggregate (the
+        # real-phone fix): the aggregate is whichever phone
+        # reported last; these lines keep every phone's own
+        # freshness visible, so a healthy eye cannot mask a
+        # silent one on this page.
+        for w in e.get("eyes") or []:
+            wstate = (f'reaches it ({w.get("latency_ms")} ms)'
+                      if w.get("reachable") else "FAILING")
+            eye += (f'<br><span class="sub">eye '
+                    f'{esc(w.get("eye_id") or "")}: {wstate}, '
+                    + fmt_age(w.get("ts"), now_ts) + "</span>")
         target = {1: "ok", 0: "FAILING"}.get(
             e.get("last_target_ok"), "—")
         rows += (

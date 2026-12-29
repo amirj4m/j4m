@@ -149,9 +149,16 @@ Detection and rotation routes (stage 8):
                             in the event log: a pulse every minute
                             forever is state, not history.
     POST /eye/report        {"edge": "<name>", "reachable": bool,
-                            "latency_ms": ..., "ts": ...} — the Iran
+                            "latency_ms": ..., "ts": ...,
+                            "eye_id": "<id>" (optional)} — the Iran
                             eye's reachability verdict on one edge.
                             Authorised by J4M_CORE_EYE_TOKEN only.
+                            An eye_id (the app's per-install
+                            identity) is additionally stored per
+                            (edge, eye) in eye_witness and shown
+                            per eye in GET /admin/edges; the
+                            edge-row aggregate — and with it every
+                            verdict and rotation — is unchanged.
     GET  /eye/edges         the eye's probe list: every registered,
                             unburned edge as {name, host, tcp_port,
                             http_port}. The eye fetches it through
@@ -489,6 +496,14 @@ CREATE TABLE IF NOT EXISTS usage_door_ip_daily (
     credited_up INTEGER NOT NULL DEFAULT 0,
     credited_down INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (door, ip, day)
+);
+CREATE TABLE IF NOT EXISTS eye_witness (
+    edge_id INTEGER NOT NULL REFERENCES edges(id),
+    eye_id TEXT NOT NULL,
+    reachable INTEGER,
+    latency_ms REAL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (edge_id, eye_id)
 );
 """
 
@@ -1648,13 +1663,26 @@ class Core:
             return 200, {"ok": True, "edge": row["name"],
                          "verdict": row["verdict"]}
 
-    def eye_report(self, name, reachable, latency_ms=None):
+    def eye_report(self, name, reachable, latency_ms=None,
+                   eye_id=None):
         """One reachability report from the Iran eye about one edge.
         The eye is a witness, not a judge: it says only "from here,
         this edge answered / did not answer". The verdict — and
         anything that follows from it — is the core's. Reports about
         edges the core has never heard of are refused: a typo'd name
-        on the eye must fail loudly, not silently witness nothing."""
+        on the eye must fail loudly, not silently witness nothing.
+
+        The edge-row witness above is the aggregate the verdict
+        machine reads, and it is deliberately unchanged: whichever
+        eye reported last speaks for the edge, exactly as before.
+        Alongside it (the real-phone fix), a report that carries an
+        eye_id also lands in eye_witness, keyed by (edge, eye): one
+        row per phone, holding that phone's own latest reachability
+        and freshness, so a healthy eye can no longer silently
+        overwrite a dead one's silence — the admin view shows every
+        witness separately. Reports without an eye_id (the v1.0
+        app) still count toward the aggregate, as they always did;
+        they simply have no per-eye row."""
         with self.lock:
             t = now()
             row = self._edge_row_by_name(name)
@@ -1675,6 +1703,18 @@ class Core:
                 (1 if reachable else 0, latency_ms, t, streak,
                  streak_start, row["id"]),
             )
+            if eye_id:
+                self.db.execute(
+                    "INSERT INTO eye_witness"
+                    " (edge_id, eye_id, reachable, latency_ms, ts)"
+                    " VALUES (?, ?, ?, ?, ?)"
+                    " ON CONFLICT (edge_id, eye_id) DO UPDATE SET"
+                    " reachable = excluded.reachable,"
+                    " latency_ms = excluded.latency_ms,"
+                    " ts = excluded.ts",
+                    (row["id"], eye_id,
+                     1 if reachable else 0, latency_ms, t),
+                )
             row = self._evaluate_edge(self._edge_row_by_name(name), t)
             self.db.commit()
             return 200, {"ok": True, "edge": row["name"],
@@ -1903,8 +1943,29 @@ class Core:
                     recent_kinds,
                 ).fetchall()
             ]
+            witnesses = {}
+            for w in self.db.execute(
+                "SELECT edge_id, eye_id, reachable, latency_ms, ts"
+                " FROM eye_witness ORDER BY eye_id"
+            ).fetchall():
+                witnesses.setdefault(w["edge_id"], []).append({
+                    "eye_id": w["eye_id"],
+                    "reachable": bool(w["reachable"]),
+                    "latency_ms": w["latency_ms"],
+                    "ts": w["ts"],
+                    "age_seconds": round(t - w["ts"], 1),
+                })
+            views = []
+            for r in rows:
+                view = self._edge_view(r, t)
+                # Each eye's own witness, beside the aggregate the
+                # verdict machine reads: freshness and reachability
+                # per phone, so one eye's health can no longer
+                # mask another's silence in what the operator sees.
+                view["eyes"] = witnesses.get(r["id"], [])
+                views.append(view)
             return 200, {
-                "edges": [self._edge_view(r, t) for r in rows],
+                "edges": views,
                 "nodes": nodes,
                 "assignments": assignments,
                 "events": recent,
@@ -3073,6 +3134,7 @@ def make_handler(core, api_tokens, eye_token=None):
                 edge = body.get("edge")
                 reachable = body.get("reachable")
                 latency = body.get("latency_ms")
+                eye_id = body.get("eye_id")
                 if not isinstance(edge, str) or not edge \
                         or not isinstance(reachable, bool):
                     return self._send(
@@ -3082,9 +3144,16 @@ def make_handler(core, api_tokens, eye_token=None):
                         or isinstance(latency, bool)):
                     return self._send(
                         400, {"error": "latency_ms must be a number"})
+                if eye_id is not None and (
+                        not isinstance(eye_id, str)
+                        or not 1 <= len(eye_id) <= 64):
+                    return self._send(
+                        400, {"error": "eye_id must be a string"
+                                       " of 1-64 characters"})
                 code, obj = core.eye_report(
                     edge, reachable,
-                    None if latency is None else float(latency))
+                    None if latency is None else float(latency),
+                    eye_id)
                 return self._send(code, obj)
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
