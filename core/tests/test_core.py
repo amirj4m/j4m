@@ -2037,6 +2037,68 @@ class Stage8Test(unittest.TestCase):
         self.assertIn(code, (200, 201), obj)
         return obj["edge"]
 
+    # -- node draining --------------------------------------------------
+
+    def bundle_text(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            text = resp.read().decode()
+        if "://" not in text:
+            try:
+                text = base64.b64decode(text.strip()).decode()
+            except ValueError:
+                pass
+        return text
+
+    def test_draining_excludes_the_node_from_new_renders(self):
+        green_tok, _ = self.root_tokens()
+        code, obj = self.call("POST", "/admin/nodes",
+                              {"name": "s8-node-a"})
+        self.assertEqual(code, 201, obj)
+        node_a = obj["node"]["id"]
+        code, obj = self.call(
+            "POST", f"/nodes/{node_a}/engine",
+            {"engine": "xray"})
+        self.assertEqual(code, 200, obj)
+        # Node A is the only node: renders use its xray set (the
+        # VLESS leg alone) — one link in the bundle.
+        text = self.bundle_text(green_tok)
+        self.assertEqual(text.count("://"), 1)
+        code, obj = self.call("POST", "/admin/nodes",
+                              {"name": "s8-node-b"})
+        self.assertEqual(code, 201, obj)
+        # Drain A: it is told so on its own config fetch, and it
+        # keeps its own engine there — draining is not a shutdown.
+        code, obj = self.call(
+            "POST", f"/admin/nodes/{node_a}/draining",
+            {"draining": True})
+        self.assertEqual(code, 200, obj)
+        self.assertEqual(obj["node"]["draining"], 1)
+        code, obj = self.call(
+            "GET", "/nodes/config?node=s8-node-a")
+        self.assertEqual(code, 200, obj)
+        self.assertTrue(obj["draining"])
+        self.assertEqual(obj["engine"], "xray")
+        # But NEW renders pass it over: node B's sing-box set
+        # (three legs) renders instead.
+        text = self.bundle_text(green_tok)
+        self.assertEqual(text.count("://"), 3)
+        # Undrain, and A wins renders again.
+        code, obj = self.call(
+            "POST", f"/admin/nodes/{node_a}/draining",
+            {"draining": False})
+        self.assertEqual(code, 200, obj)
+        text = self.bundle_text(green_tok)
+        self.assertEqual(text.count("://"), 1)
+        # Unknown nodes and non-boolean flags are refused.
+        code, _ = self.call("POST", "/admin/nodes/999999/draining",
+                            {"draining": True})
+        self.assertEqual(code, 404)
+        code, _ = self.call(
+            "POST", f"/admin/nodes/{node_a}/draining",
+            {"draining": "yes"})
+        self.assertEqual(code, 400)
+
     def test_05_seeded_assignment_matches_the_env_edge(self):
         code, obj = self.call("GET", "/admin/edges")
         self.assertEqual(code, 200, obj)

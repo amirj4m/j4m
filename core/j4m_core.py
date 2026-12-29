@@ -624,6 +624,14 @@ class Core:
                 "ALTER TABLE nodes ADD COLUMN engine TEXT NOT NULL"
                 " DEFAULT 'singbox'"
             )
+        if "draining" not in node_cols:
+            # Stage 8: a draining node keeps serving the config it
+            # already rendered but is passed over for NEW renders —
+            # the honest minimum of draining (no session migration).
+            self.db.execute(
+                "ALTER TABLE nodes ADD COLUMN draining INTEGER"
+                " NOT NULL DEFAULT 0"
+            )
         # Stage 8 gives edges an identity and a pulse: the name an
         # edge reports under (its J4M_EDGE_NAME), and the liveness
         # the heartbeat maintains on the row. Uniqueness of the name
@@ -1143,13 +1151,16 @@ class Core:
 
     def _active_engine(self):
         """The engine whose protocol set subscriptions render from:
-        the first active node's engine. With no node registered yet
-        (a fresh core), the default engine — sing-box, the front
-        engine — applies. Caller must hold the lock.
+        the first active node's engine. Draining nodes are passed
+        over (stage 8): they keep serving what they already
+        rendered but win no new renders. With no eligible node
+        registered yet (a fresh core), the default engine —
+        sing-box, the front engine — applies. Caller must hold
+        the lock.
         """
         row = self.db.execute(
             "SELECT engine FROM nodes WHERE status = 'active'"
-            " ORDER BY id LIMIT 1"
+            " AND draining = 0 ORDER BY id LIMIT 1"
         ).fetchone()
         if row is not None and row["engine"] in ENGINE_PROTOCOLS:
             return row["engine"]
@@ -1271,17 +1282,26 @@ class Core:
                 " WHERE u.status = 'active' ORDER BY c.user_id"
             ).fetchall()
             engine = None
+            draining = False
             if node_name:
                 nrow = self.db.execute(
-                    "SELECT engine FROM nodes WHERE name = ?",
+                    "SELECT engine, draining FROM nodes"
+                    " WHERE name = ?",
                     (node_name,),
                 ).fetchone()
-                if nrow is not None and nrow["engine"] in ENGINE_PROTOCOLS:
-                    engine = nrow["engine"]
+                if nrow is not None:
+                    draining = bool(nrow["draining"])
+                    if nrow["engine"] in ENGINE_PROTOCOLS:
+                        engine = nrow["engine"]
             if engine is None:
                 engine = self._active_engine()
             return 200, {
                 "engine": engine,
+                # The named node's own draining flag (stage 8): the
+                # agent is TOLD it is draining — it keeps serving
+                # this config; the core simply stops choosing it
+                # for new renders.
+                "draining": draining,
                 "edge": {
                     "host": self.edge.host,
                     "vless_port": self.edge.vless_port,
@@ -1936,6 +1956,33 @@ class Core:
             ).fetchone()
             return 200, {"edge": dict(row)}
 
+    def set_node_draining(self, node_id, draining):
+        """Set or clear a node's draining flag (stage 8). Draining
+        is deliberately shallow: the node keeps serving the config
+        it already rendered — nobody connected through it is cut —
+        but the core passes it over when choosing the engine for
+        NEW renders, and the node is told the flag on its next
+        config fetch. No session migration is promised or faked."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            if row is None:
+                return 404, {"error": "no such node"}
+            self.db.execute(
+                "UPDATE nodes SET draining = ? WHERE id = ?",
+                (1 if draining else 0, node_id),
+            )
+            self._event("node_draining_set", {
+                "node_id": node_id, "name": row["name"],
+                "draining": bool(draining),
+            })
+            self.db.commit()
+            row = self.db.execute(
+                "SELECT * FROM nodes WHERE id = ?", (node_id,)
+            ).fetchone()
+            return 200, {"node": dict(row)}
+
     def revoke_edge(self, edge_id):
         """Marks an edge revoked in the inventory and writes the
         audit event. This is the panel half of the captured-edge
@@ -2585,6 +2632,18 @@ def make_handler(core, api_tokens, eye_token=None):
                         400, {"error": "node_id and address required"}
                     )
                 code, obj = core.register_edge(node_id, address)
+                return self._send(code, obj)
+            if len(parts) == 4 and parts[:2] == ["admin", "nodes"] \
+                    and parts[3] == "draining":
+                try:
+                    node_id = int(parts[2])
+                except ValueError:
+                    return self._send(404, {"error": "no such node"})
+                draining = body.get("draining")
+                if not isinstance(draining, bool):
+                    return self._send(
+                        400, {"error": "draining must be a boolean"})
+                code, obj = core.set_node_draining(node_id, draining)
                 return self._send(code, obj)
             if len(parts) == 4 and parts[:2] == ["admin", "edges"] \
                     and parts[3] == "role":
