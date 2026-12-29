@@ -97,6 +97,132 @@ class UdpEcho(threading.Thread):
             self.sock.sendto(data, addr)
 
 
+class ParseForwardsTest(unittest.TestCase):
+    def test_range_expands(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "edge"))
+        import j4m_edge
+        self.assertEqual(
+            j4m_edge.parse_forwards("20000-20002:10443", "test"),
+            [(20000, 10443), (20001, 10443), (20002, 10443)])
+        self.assertEqual(
+            j4m_edge.parse_forwards("443:10443,8443:10843", "test"),
+            [(443, 10443), (8443, 10843)])
+        with self.assertRaises(SystemExit):
+            j4m_edge.parse_forwards("1-99999:10443", "test")
+
+
+class _FakeCore(threading.Thread):
+    """A one-endpoint HTTP server that records what the edge sends
+    it — the counting reporter test's stand-in for the real core."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        self.posts = []
+
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode()
+                outer.posts.append({
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "body": body,
+                })
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.server.server_address[1]
+
+    def run(self):
+        self.server.serve_forever()
+
+
+class EdgeStatsReportTest(unittest.TestCase):
+    """Concurrency counting, edge half: with core coordinates in its
+    env, the edge reports each accepted connection (the door it
+    arrived on + the real source IP) to the core."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.node = TcpEcho()
+        cls.node.start()
+        cls.core = _FakeCore()
+        cls.core.start()
+        cls.listen = free_port(socket.SOCK_STREAM)
+        env = dict(
+            os.environ,
+            J4M_EDGE_TARGET_HOST="127.0.0.1",
+            J4M_EDGE_LISTEN_HOST="127.0.0.1",
+            J4M_EDGE_TCP_FORWARDS=f"{cls.listen}:{cls.node.port}",
+            J4M_EDGE_CORE_URL=f"http://127.0.0.1:{cls.core.port}",
+            J4M_EDGE_TOKEN="throwaway-edge-token",
+            J4M_EDGE_NAME="edge-test",
+            J4M_EDGE_REPORT_SECONDS="1",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, EDGE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(
+                    ("127.0.0.1", cls.listen), timeout=1
+                ):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"edge exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("edge did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+
+    def test_connection_is_reported_with_door_and_source(self):
+        import json
+        with socket.create_connection(
+            ("127.0.0.1", self.listen), timeout=5
+        ) as s:
+            s.sendall(b"count me")
+            s.recv(65536)
+        deadline = time.time() + 10
+        seen = []
+        while time.time() < deadline:
+            for post in self.core.posts:
+                if post["path"] != "/edges/stats":
+                    continue
+                self.assertEqual(post["auth"],
+                                 "Bearer throwaway-edge-token")
+                body = json.loads(post["body"])
+                self.assertEqual(body["edge"], "edge-test")
+                seen.extend(body["connections"])
+            if seen:
+                break
+            time.sleep(0.2)
+        self.assertTrue(seen, "the edge reported no connections")
+        event = seen[-1]
+        self.assertEqual(event["door"], self.listen)
+        self.assertEqual(event["ip"], "127.0.0.1")
+
+
 class EdgeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

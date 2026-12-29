@@ -171,7 +171,8 @@ class EngineProtocolSetsTest(unittest.TestCase):
 class XrayServerRendererTest(unittest.TestCase):
     def test_vless_reality_inbound_with_same_identities(self):
         users = [
-            {"vless_uuid": VLESS_UUID, "hysteria2_password": HY2_PW,
+            {"user_code": "TSTC1", "vless_uuid": VLESS_UUID,
+             "hysteria2_password": HY2_PW,
              "tuic_uuid": TUIC_UUID, "tuic_password": TUIC_PW},
         ]
         cfg = render_xray_server_config(
@@ -189,6 +190,9 @@ class XrayServerRendererTest(unittest.TestCase):
         clients = inbound["settings"]["clients"]
         self.assertEqual([c["id"] for c in clients], [VLESS_UUID])
         self.assertEqual(clients[0]["flow"], "xtls-rprx-vision")
+        # The user code rides as the xray email: the per-user key
+        # its stats and logs know (never a real name or address).
+        self.assertEqual(clients[0]["email"], "TSTC1")
         reality = inbound["streamSettings"]["realitySettings"]
         self.assertEqual(reality["privateKey"],
                          "test-private-key-placeholder")

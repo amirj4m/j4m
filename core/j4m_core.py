@@ -17,6 +17,16 @@ Environment:
                      (revocable without touching the main token)
     J4M_CORE_PANEL_TOKEN  optional third bearer token, issued to the
                      admin panel (stage 7) on the same terms
+    J4M_CORE_EDGE_TOKEN  optional fourth bearer token, issued to the
+                     edges for their stats reports (concurrency
+                     counting); one fleet credential in v1
+    J4M_DOOR_BASE_PORT / J4M_DOOR_BLOCKS  the per-user door range on
+                     the edge (default: 300 blocks from 20000)
+    J4M_MAX_DISTINCT_IPS  the concurrency ceiling: distinct source
+                     IPs per user inside the window (default 3)
+    J4M_BREACH_GRACE_SECONDS  how long over-ceiling before a breach
+                     is enforced (default 300)
+    J4M_STATS_WINDOW_SECONDS  the counting window (default 600)
     J4M_CORE_DB      SQLite path (default: j4m-core.db)
     J4M_CORE_HOST    bind host (default: 127.0.0.1)
     J4M_CORE_PORT    bind port (default: 8787)
@@ -206,6 +216,28 @@ SEGMENTS = (SEGMENT_GREEN, SEGMENT_YELLOW)
 
 RESET_COOLDOWN_SECONDS = int(os.environ.get("J4M_RESET_COOLDOWN_SECONDS", "3600"))
 
+# Concurrency counting (the distinct-IP ceiling, see the counting
+# section of the Core class). Doors: each user gets one port in
+# each of three bands — VLESS tcp, Hysteria2 udp, TUIC udp — laid
+# out from DOOR_BASE_PORT in bands of DOOR_BLOCKS, so the edge can
+# forward each band as one clean range to its node's port. A user
+# minted by the bot works the moment they exist: no per-user edge
+# change is ever needed.
+DOOR_BASE_PORT = int(os.environ.get("J4M_DOOR_BASE_PORT", "20000"))
+DOOR_BLOCKS = int(os.environ.get("J4M_DOOR_BLOCKS", "300"))
+#: Sliding window the distinct-IP count looks at.
+STATS_WINDOW_SECONDS = float(
+    os.environ.get("J4M_STATS_WINDOW_SECONDS", "600"))
+#: One person with their devices, in distinct source IPs.
+MAX_DISTINCT_IPS = int(os.environ.get("J4M_MAX_DISTINCT_IPS", "3"))
+#: How long a user must stay over the ceiling before it counts as a
+#: breach — absorbs honest IP churn (Wi-Fi to mobile, a provider
+#: renumbering) without absorbing sharing.
+BREACH_GRACE_SECONDS = float(
+    os.environ.get("J4M_BREACH_GRACE_SECONDS", "300"))
+#: Breaches inside a week that escalate rotation into revocation.
+BREACH_STRIKES_TO_REVOKE = 3
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
@@ -216,6 +248,9 @@ CREATE TABLE IF NOT EXISTS users (
     segment TEXT NOT NULL DEFAULT 'green',
     is_public_root INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active',
+    door_tcp INTEGER,
+    door_hy2 INTEGER,
+    door_tuic INTEGER,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invites (
@@ -327,6 +362,14 @@ class Core:
         # never touch the network.
         self._release_fetcher = release_fetcher or fetch_latest_release
         self._updates = {}
+        # Concurrency counting (in-memory; see the counting section):
+        # door -> [(real source ip, ts)]; user id -> first-seen-
+        # over-ceiling ts in the current crossing; user id -> when
+        # their last breach fired (a new strike must wait until the
+        # data that caused the previous one has left the window).
+        self._door_conns = {}
+        self._over_since = {}
+        self._fired_at = {}
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -488,6 +531,34 @@ class Core:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_user_code"
             " ON users(user_code)"
         )
+        # Concurrency counting added the per-user doors
+        # (door_tcp / door_hy2 / door_tuic): every user connects
+        # through their own edge ports, so the edge's report of
+        # "which source IPs used this door" is attributable without
+        # the edge knowing anything about users. Existing users are
+        # backfilled in id order; doors are never reused, even after
+        # a revocation (see _alloc_doors).
+        for col in ("door_tcp", "door_hy2", "door_tuic"):
+            if col not in cols:
+                self.db.execute(
+                    f"ALTER TABLE users ADD COLUMN {col} INTEGER"
+                )
+        self.db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_door_tcp"
+            " ON users(door_tcp)"
+        )
+        doorless = self.db.execute(
+            "SELECT id FROM users WHERE door_tcp IS NULL ORDER BY id"
+        ).fetchall()
+        for r in doorless:
+            doors = self._alloc_doors()
+            if doors is None:
+                break
+            self.db.execute(
+                "UPDATE users SET door_tcp = ?, door_hy2 = ?,"
+                " door_tuic = ? WHERE id = ?",
+                (*doors, r["id"]),
+            )
         # Stage 6 added nodes.engine (the per-node engine toggle).
         node_cols = [
             r["name"]
@@ -555,9 +626,43 @@ class Core:
             ),
         )
         user_id = cur.lastrowid
+        doors = self._alloc_doors()
+        if doors is not None:
+            self.db.execute(
+                "UPDATE users SET door_tcp = ?, door_hy2 = ?,"
+                " door_tuic = ? WHERE id = ?",
+                (*doors, user_id),
+            )
+        else:
+            # Capacity is an operations alarm, not a user-facing
+            # failure: the user is minted and renders with the
+            # shared edge ports, uncounted, until an operator widens
+            # the door range.
+            self._event("door_capacity_exhausted",
+                        {"user_id": user_id})
         self._mint_credentials(user_id)
         links = self._mint_links(user_id)
         return self._user_dict(user_id), links
+
+    def _alloc_doors(self):
+        """The next free door index, as (tcp, hy2, tuic) ports in
+        the three bands, or None when the bands are full. Monotonic:
+        MAX over every user ever minted, revoked included — a door
+        is never reused, so a dead user's door can never wake up
+        wearing a new user's name. Caller holds the lock (or is
+        inside init's migration)."""
+        row = self.db.execute(
+            "SELECT MAX(door_tcp) AS m FROM users"
+            " WHERE door_tcp IS NOT NULL"
+        ).fetchone()
+        k = 0 if row["m"] is None else row["m"] - DOOR_BASE_PORT + 1
+        if k >= DOOR_BLOCKS:
+            return None
+        return (
+            DOOR_BASE_PORT + k,
+            DOOR_BASE_PORT + DOOR_BLOCKS + k,
+            DOOR_BASE_PORT + 2 * DOOR_BLOCKS + k,
+        )
 
     def _mint_credentials(self, user_id):
         """Per-protocol credentials, generated once at user creation and
@@ -621,6 +726,22 @@ class Core:
         if segment == SEGMENT_YELLOW:
             return self.edge_yellow
         return self.edge
+
+    def _access_edge(self, user):
+        """The endpoint one user's config points at: their segment's
+        edge host, with the ports replaced by the user's own doors
+        when they have them."""
+        base = self._edge_for(user.get("segment"))
+        if not user.get("door_tcp"):
+            return base
+        return EdgeEndpoint(
+            host=base.host,
+            vless_port=user["door_tcp"],
+            hysteria2_port=user["door_hy2"],
+            tuic_port=user["door_tuic"],
+            tls_server_name=base.tls_server_name,
+            allow_insecure=base.allow_insecure,
+        )
 
     def _public_root(self):
         row = self.db.execute(
@@ -880,8 +1001,11 @@ class Core:
                 # Per-segment edge (stage 6.5): a yellow user's config
                 # points at the yellow edge endpoint; green at the
                 # default. Until the operator splits them, both are
-                # the same edge — by env, not by code.
-                edge=self._edge_for(user.get("segment")),
+                # the same edge — by env, not by code. The ports are
+                # the user's own doors (concurrency counting); a user
+                # minted before doors existed, or past capacity,
+                # renders with the segment edge's shared ports.
+                edge=self._access_edge(user),
                 reality=self.reality,
                 protocols=ENGINE_PROTOCOLS[self._active_engine()],
             )
@@ -951,8 +1075,9 @@ class Core:
         """
         with self.lock:
             rows = self.db.execute(
-                "SELECT c.vless_uuid, c.hysteria2_password, c.tuic_uuid,"
-                " c.tuic_password FROM credentials c"
+                "SELECT c.user_id, u.user_code, c.vless_uuid,"
+                " c.hysteria2_password, c.tuic_uuid, c.tuic_password"
+                " FROM credentials c"
                 " JOIN users u ON u.id = c.user_id"
                 " WHERE u.status = 'active' ORDER BY c.user_id"
             ).fetchall()
@@ -1177,35 +1302,68 @@ class Core:
             return 201, {"cost": dict(row),
                          "summary": self._cost_summary()}
 
+    def _apply_revoke(self, user_id):
+        """The revoke itself, shared by the panel's kill switch and
+        the concurrency ceiling's escalation. Caller holds the lock
+        and writes the audit event, so each path names its own
+        reason. The row and the tree stay — attribution history is
+        never deleted (design rule since the audit)."""
+        t = now()
+        self.db.execute(
+            "UPDATE users SET status = 'revoked' WHERE id = ?",
+            (user_id,),
+        )
+        self.db.execute(
+            "UPDATE subscriptions SET status = 'revoked',"
+            " revoked_at = ? WHERE user_id = ? AND status = 'live'",
+            (t, user_id),
+        )
+        self.db.execute(
+            "UPDATE invites SET status = 'revoked',"
+            " revoked_at = ? WHERE owner_id = ? AND status = 'live'",
+            (t, user_id),
+        )
+
     def revoke_user(self, user_id):
         """The panel's kill switch for one user: the account is
         marked revoked and both permanent links die in the same
-        transaction. The row and the tree stay — attribution history
-        is never deleted (design rule since the audit)."""
+        transaction."""
         with self.lock:
             row = self.db.execute(
                 "SELECT * FROM users WHERE id = ?", (user_id,)
             ).fetchone()
             if row is None:
                 return 404, {"error": "no such user"}
-            t = now()
-            self.db.execute(
-                "UPDATE users SET status = 'revoked' WHERE id = ?",
-                (user_id,),
-            )
-            self.db.execute(
-                "UPDATE subscriptions SET status = 'revoked',"
-                " revoked_at = ? WHERE user_id = ? AND status = 'live'",
-                (t, user_id),
-            )
-            self.db.execute(
-                "UPDATE invites SET status = 'revoked',"
-                " revoked_at = ? WHERE owner_id = ? AND status = 'live'",
-                (t, user_id),
-            )
+            self._apply_revoke(user_id)
             self._event("user_revoked", {"user_id": user_id})
             self.db.commit()
             return 200, {"user": self._user_dict(user_id)}
+
+    def rotate_credentials(self, user_id, reason):
+        """Fresh engine credentials for one user, replacing the old
+        ones in the same row. This is the one operation that kills
+        copies of a user's config wherever they were pasted: the
+        node agents render only the current credentials, so the old
+        UUID/passwords stop working at the next render, while the
+        subscription link itself stays live and the owner's apps
+        pick the new config up on their next refresh. (A link reset,
+        by contrast, changes only the token — see
+        _mint_credentials.) Caller holds the lock."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO credentials (user_id, vless_uuid,"
+            " hysteria2_password, tuic_uuid, tuic_password,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                str(uuid.uuid4()),
+                secrets.token_urlsafe(18),
+                str(uuid.uuid4()),
+                secrets.token_urlsafe(18),
+                now(),
+            ),
+        )
+        self._event("credentials_rotated",
+                    {"user_id": user_id, "reason": reason})
 
     def revoke_edge(self, edge_id):
         """Marks an edge revoked in the inventory and writes the
@@ -1317,6 +1475,151 @@ class Core:
 
     def updates_status(self):
         return 200, self._updates_view()
+
+    # -- concurrency counting (the stage-5 ceiling, completed) ------
+    # The anti-sharing ceiling from the issuance decision (notebook
+    # 4.6): one config is for one person with their own devices.
+    # What is countable in this architecture is the number of
+    # DISTINCT REAL SOURCE IPs a user's config connects from inside
+    # a sliding window — also exactly the signal that means
+    # "shared": one person is one household plus a phone network; a
+    # config pasted to friends lights up from several households at
+    # once.
+    #
+    # Attribution comes from the doors, not from the engines:
+    # sing-box exposes no per-user live connection count through any
+    # stock API (verified against 1.14.12 — its successful
+    # connections are not even logged), and behind a blank edge the
+    # node never sees a real source IP. So every user connects
+    # through their own edge ports. The edge forwards a whole door
+    # range to the node and reports, per accepted connection, only
+    # (door, source IP, time) — it holds no user data and learns
+    # nothing; the core alone knows which user a door belongs to.
+
+    def ingest_edge_stats(self, edge_name, connections):
+        """One edge report: [{door, ip, ts}]. Stored in memory only —
+        a core restart forgets the window and the next reports (a
+        minute apart) rebuild it; nothing here is history."""
+        with self.lock:
+            t = now()
+            for c in connections or []:
+                try:
+                    door = int(c["door"])
+                    ip = str(c["ip"])
+                    ts = float(c.get("ts") or t)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self._door_conns.setdefault(door, []).append((ip, ts))
+            self._prune_stats(t)
+            self._evaluate_ceiling(t)
+            self.db.commit()
+            return 200, {"ok": True, "doors": len(self._door_conns)}
+
+    def _prune_stats(self, t):
+        cutoff = t - STATS_WINDOW_SECONDS
+        self._door_conns = {
+            door: [e for e in events if e[1] >= cutoff]
+            for door, events in self._door_conns.items()
+        }
+        self._door_conns = {
+            d: ev for d, ev in self._door_conns.items() if ev
+        }
+
+    def _live_ips(self):
+        """{user_code: {ip, ...}} over the window, via the doors.
+        Caller holds the lock."""
+        by_user = {}
+        for r in self.db.execute(
+            "SELECT user_code, door_tcp, door_hy2, door_tuic"
+            " FROM users WHERE door_tcp IS NOT NULL"
+            " AND user_code IS NOT NULL"
+        ).fetchall():
+            ips = set()
+            for door in (r["door_tcp"], r["door_hy2"], r["door_tuic"]):
+                for ip, _ts in self._door_conns.get(door, []):
+                    ips.add(ip)
+            if ips:
+                by_user[r["user_code"]] = ips
+        return by_user
+
+    def _evaluate_ceiling(self, t):
+        """Breach handling, run after every ingest. Caller holds the
+        lock and commits. A user over the ceiling starts a grace
+        clock; still over when it runs out, their credentials rotate
+        (shared copies die; the owner's subscription refresh heals
+        their own apps) and a strike is recorded. The third strike
+        inside a week revokes the account outright — rotation was
+        offered and the sharing went on."""
+        by_user = self._live_ips()
+        codes = {
+            r["user_code"]: r["id"]
+            for r in self.db.execute(
+                "SELECT id, user_code FROM users"
+                " WHERE status = 'active' AND user_code IS NOT NULL"
+            ).fetchall()
+        }
+        for code, user_id in codes.items():
+            ips = by_user.get(code, set())
+            if len(ips) <= MAX_DISTINCT_IPS:
+                self._over_since.pop(user_id, None)
+                continue
+            since = self._over_since.setdefault(user_id, t)
+            if t - since < BREACH_GRACE_SECONDS:
+                continue
+            # Strikes are separated by the window: the reports that
+            # caused the last strike keep arriving for a while, and
+            # they must not fire the next one. A new strike needs a
+            # crossing that is still there after the old data has
+            # aged out — continuous sharing therefore escalates
+            # strike by strike (rotation, rotation, revocation)
+            # instead of machine-gunning to revocation in a minute.
+            fired = self._fired_at.get(user_id)
+            if fired is not None and t - fired < STATS_WINDOW_SECONDS:
+                continue
+            self._over_since.pop(user_id, None)
+            self._fired_at[user_id] = t
+            self.rotate_credentials(user_id, "concurrent_ceiling")
+            self._event("concurrent_breach", {
+                "user_id": user_id,
+                "user_code": code,
+                "distinct_ips": len(ips),
+                "ips": sorted(ips),
+                "ceiling": MAX_DISTINCT_IPS,
+            })
+            strikes = sum(
+                1
+                for r in self.db.execute(
+                    "SELECT payload FROM events"
+                    " WHERE kind = 'concurrent_breach' AND ts >= ?",
+                    (t - 7 * 86400.0,),
+                ).fetchall()
+                if json.loads(r["payload"]).get("user_id") == user_id
+            )
+            if strikes >= BREACH_STRIKES_TO_REVOKE:
+                self._apply_revoke(user_id)
+                self._event("user_revoked", {
+                    "user_id": user_id,
+                    "via": "concurrent_ceiling",
+                    "strikes": strikes,
+                })
+
+    def live_view(self):
+        """What the panel shows about right now: per-user distinct
+        source IPs inside the window, and who is over the ceiling."""
+        with self.lock:
+            by_user = self._live_ips()
+            return 200, {
+                "window_seconds": STATS_WINDOW_SECONDS,
+                "ceiling": MAX_DISTINCT_IPS,
+                "users": {
+                    code: {
+                        "distinct_ips": len(ips),
+                        "ips": sorted(ips),
+                        "over_ceiling": len(ips) > MAX_DISTINCT_IPS,
+                    }
+                    for code, ips in sorted(by_user.items())
+                },
+            }
 
     def admin_stats(self):
         """One read for the whole dashboard: users and tree growth,
@@ -1495,6 +1798,9 @@ def make_handler(core, api_tokens):
             if parts == ["admin", "updates"]:
                 code, obj = core.updates_status()
                 return self._send(code, obj)
+            if parts == ["admin", "live"]:
+                code, obj = core.live_view()
+                return self._send(code, obj)
             if parts == ["nodes", "config"]:
                 code, obj = core.node_config(query.get("node", [None])[0])
                 return self._send(code, obj)
@@ -1658,6 +1964,14 @@ def make_handler(core, api_tokens):
                     )
                 code, obj = core.register_edge(node_id, address)
                 return self._send(code, obj)
+            if path == "/edges/stats":
+                edge = body.get("edge")
+                conns = body.get("connections")
+                if not edge or not isinstance(conns, list):
+                    return self._send(
+                        400, {"error": "edge and connections required"})
+                code, obj = core.ingest_edge_stats(edge, conns)
+                return self._send(code, obj)
             if path == "/nodes/heartbeat":
                 name = body.get("node")
                 if not name:
@@ -1704,6 +2018,13 @@ def main():
     panel_token = os.environ.get("J4M_CORE_PANEL_TOKEN")
     if panel_token:
         api_tokens.add(panel_token)
+    # The edges (concurrency counting) report with a credential of
+    # their own on the same terms. Per-edge credentials — one per
+    # edge row, revocable from the panel — are the stage-8 form of
+    # this; v1 shares one edge credential across the fleet.
+    edge_token = os.environ.get("J4M_CORE_EDGE_TOKEN")
+    if edge_token:
+        api_tokens.add(edge_token)
     db_path = os.environ.get("J4M_CORE_DB", "j4m-core.db")
     host = os.environ.get("J4M_CORE_HOST", "127.0.0.1")
     port = int(os.environ.get("J4M_CORE_PORT", "8787"))

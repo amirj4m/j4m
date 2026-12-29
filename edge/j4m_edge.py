@@ -22,6 +22,26 @@ Environment:
                            listen:target pairs; may be empty)
     J4M_EDGE_UDP_FORWARDS  e.g. "11443:10443,11843:10843"
     J4M_EDGE_UDP_IDLE_SECONDS  UDP session idle timeout (default: 180)
+    J4M_EDGE_CORE_URL      optional: where the core lives, for the
+                           concurrency-counting reports. With
+                           J4M_EDGE_TOKEN and J4M_EDGE_NAME also set,
+                           the edge reports every connection it
+                           accepts (the door it arrived on + the real
+                           source IP + the time) to the core, which
+                           counts distinct source IPs per door owner.
+                           The edge still holds no user data of any
+                           kind — a door is just a port number here;
+                           without these variables it reports nothing
+                           and behaves exactly as before.
+    J4M_EDGE_TOKEN         this edge fleet's credential for the core
+    J4M_EDGE_NAME          this edge's name in its reports
+    J4M_EDGE_REPORT_SECONDS  report cadence (default: 60)
+
+Forwards may name a door RANGE as "20000-20899:10443": every port
+in the range listens and forwards to the one target. That is how
+the per-user doors are served — the core allocates doors inside
+the range the edge was configured with, so a newly minted user
+needs no edge change at all.
 
 Self-check: on start, every TCP forward is proven by a real connect
 to its target; every UDP forward is probed with a connected socket —
@@ -32,10 +52,13 @@ down at edge start may come back, and the relay must not die for it.
 """
 
 import asyncio
+import json
 import os
 import signal
 import sys
 import time
+import urllib.error
+import urllib.request
 
 TARGET_HOST = os.environ.get("J4M_EDGE_TARGET_HOST", "")
 LISTEN_HOST = os.environ.get("J4M_EDGE_LISTEN_HOST", "0.0.0.0")
@@ -46,8 +69,15 @@ def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
 
+#: One forward spec may expand to at most this many listeners (a
+#: door range); more is a configuration error, not ambition.
+MAX_RANGE_PORTS = 2000
+
+
 def parse_forwards(spec, what):
-    """'11443:10443,11843:10843' -> [(11443, 10443), (11843, 10843)]."""
+    """'11443:10443,11843:10843' -> [(11443, 10443), (11843, 10843)].
+    A chunk may be a range, '20000-20002:10443', expanding to one
+    forward per port in the range — the per-user doors."""
     forwards = []
     for chunk in (spec or "").split(","):
         chunk = chunk.strip()
@@ -57,10 +87,87 @@ def parse_forwards(spec, what):
         if not sep:
             raise SystemExit(f"{what}: bad forward {chunk!r} (want listen:target)")
         try:
-            forwards.append((int(listen), int(target)))
+            target_port = int(target)
+            if "-" in listen:
+                lo, _, hi = listen.partition("-")
+                lo, hi = int(lo), int(hi)
+                if hi < lo or hi - lo + 1 > MAX_RANGE_PORTS:
+                    raise SystemExit(
+                        f"{what}: bad range {chunk!r} "
+                        f"(max {MAX_RANGE_PORTS} ports)")
+                forwards.extend(
+                    (p, target_port) for p in range(lo, hi + 1))
+            else:
+                forwards.append((int(listen), target_port))
         except ValueError:
             raise SystemExit(f"{what}: non-numeric port in {chunk!r}")
     return forwards
+
+
+# -- connection log (concurrency counting) --------------------------------
+
+
+class ConnectionLog:
+    """Accept events for the core's concurrency counting. Every
+    connection this edge forwards is recorded once — the door (the
+    listen port it arrived on), the real source IP, and the time.
+    The reporter sends each event once; the core owns the window
+    and the attribution. Events that age past the window unsent are
+    dropped: they can no longer count there either."""
+
+    WINDOW_SECONDS = float(
+        os.environ.get("J4M_STATS_WINDOW_SECONDS", "600"))
+
+    def __init__(self):
+        self.pending = []
+
+    def record(self, door, ip):
+        if door is None or ip is None:
+            return
+        self.pending.append(
+            {"door": int(door), "ip": str(ip), "ts": time.time()})
+
+    def take(self):
+        cutoff = time.time() - self.WINDOW_SECONDS
+        fresh = [e for e in self.pending if e["ts"] >= cutoff]
+        self.pending = []
+        return fresh
+
+    def put_back(self, events):
+        self.pending = events + self.pending
+
+
+CONNECTION_LOG = ConnectionLog()
+
+
+def _post_stats(core_url, token, edge_name, events):
+    body = json.dumps(
+        {"edge": edge_name, "connections": events}).encode()
+    req = urllib.request.Request(
+        core_url.rstrip("/") + "/edges/stats", data=body,
+        method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        resp.read()
+
+
+async def stats_reporter(core_url, token, edge_name, interval):
+    """Sends the connection log to the core every interval. A failed
+    send keeps the events for the next round; the relay itself never
+    notices any of this."""
+    while True:
+        await asyncio.sleep(interval)
+        events = CONNECTION_LOG.take()
+        if not events:
+            continue
+        try:
+            await asyncio.to_thread(
+                _post_stats, core_url, token, edge_name, events)
+        except (urllib.error.URLError, OSError) as e:
+            CONNECTION_LOG.put_back(events)
+            log(f"stats report failed; keeping {len(events)} "
+                f"events: {e}")
 
 
 # -- TCP -----------------------------------------------------------------
@@ -83,7 +190,14 @@ async def _pipe(reader, writer):
             pass
 
 
-async def _tcp_handle(client_reader, client_writer, target_port):
+async def _tcp_handle(client_reader, client_writer, target_port,
+                      listen_port=None):
+    peername = client_writer.get_extra_info("peername")
+    if peername:
+        # Counting: which door this connection arrived on, and the
+        # real source behind it. Recorded at accept time; the
+        # forward itself is unchanged.
+        CONNECTION_LOG.record(listen_port, peername[0])
     try:
         node_reader, node_writer = await asyncio.open_connection(
             TARGET_HOST, target_port
@@ -104,7 +218,7 @@ async def _tcp_handle(client_reader, client_writer, target_port):
 
 async def serve_tcp(listen_port, target_port):
     server = await asyncio.start_server(
-        lambda r, w: _tcp_handle(r, w, target_port),
+        lambda r, w: _tcp_handle(r, w, target_port, listen_port),
         LISTEN_HOST,
         listen_port,
     )
@@ -141,8 +255,9 @@ class _UdpListener(asyncio.DatagramProtocol):
     per client address so replies find their way back; sessions die
     after the idle timeout."""
 
-    def __init__(self, target_port):
+    def __init__(self, target_port, listen_port=None):
         self.target_port = target_port
+        self.listen_port = listen_port
         self.transport = None
         # client_addr -> {"transport": upstream transport or None while
         # it is being opened, "pending": [datagrams waiting for it],
@@ -191,6 +306,9 @@ class _UdpListener(asyncio.DatagramProtocol):
             entry["pending"].append(data)
 
     async def _open(self, client_addr, entry):
+        # Counting: one event per UDP session, on the door it
+        # arrived on (see the TCP path).
+        CONNECTION_LOG.record(self.listen_port, client_addr[0])
         loop = asyncio.get_running_loop()
         try:
             transport, _ = await loop.create_datagram_endpoint(
@@ -213,7 +331,7 @@ class _UdpListener(asyncio.DatagramProtocol):
 async def serve_udp(listen_port, target_port):
     loop = asyncio.get_running_loop()
     transport, _ = await loop.create_datagram_endpoint(
-        lambda: _UdpListener(target_port),
+        lambda: _UdpListener(target_port, listen_port),
         local_addr=(LISTEN_HOST, listen_port),
     )
     log(f"udp forward {LISTEN_HOST}:{listen_port} -> {TARGET_HOST}:{target_port}")
@@ -273,10 +391,21 @@ async def check_udp(target_port):
 
 
 async def self_check(tcp_forwards, udp_forwards):
+    # A door range forwards a hundred doors at one target; probing
+    # the same target a hundred times proves nothing extra, so the
+    # check runs once per distinct target.
+    seen = set()
     for listen_port, target_port in tcp_forwards:
+        if ("tcp", target_port) in seen:
+            continue
+        seen.add(("tcp", target_port))
         result = await check_tcp(target_port)
         log(f"self-check tcp {listen_port}->{target_port}: {result}")
+    seen = set()
     for listen_port, target_port in udp_forwards:
+        if ("udp", target_port) in seen:
+            continue
+        seen.add(("udp", target_port))
         result = await check_udp(target_port)
         log(f"self-check udp {listen_port}->{target_port}: {result}")
 
@@ -305,12 +434,28 @@ async def run():
         closers.append(await serve_udp(listen_port, target_port))
     log(f"edge up: {len(tcp_forwards)} tcp + {len(udp_forwards)} udp forwards")
 
+    # Counting reports are opt-in by configuration: an edge with no
+    # core coordinates reports nothing and is exactly the dumb relay
+    # it was before.
+    core_url = os.environ.get("J4M_EDGE_CORE_URL", "")
+    edge_token = os.environ.get("J4M_EDGE_TOKEN", "")
+    edge_name = os.environ.get("J4M_EDGE_NAME", "")
+    reporter = None
+    if core_url and edge_token and edge_name:
+        interval = float(os.environ.get("J4M_EDGE_REPORT_SECONDS", "60"))
+        reporter = asyncio.get_running_loop().create_task(
+            stats_reporter(core_url, edge_token, edge_name, interval))
+        log(f"stats reporting on: every {interval:g}s to the core "
+            f"as '{edge_name}'")
+
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop.set)
     await stop.wait()
     log("edge shutting down")
+    if reporter is not None:
+        reporter.cancel()
     for c in closers:
         c.close()
 

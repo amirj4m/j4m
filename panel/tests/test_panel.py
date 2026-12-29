@@ -188,6 +188,31 @@ class PanelTest(unittest.TestCase):
         code, body = self.get(opener, "/costs")
         self.assertIn("big box", body)
 
+    def test_live_section_shows_door_attributed_ips(self):
+        # A user with doors; the edge reports two households on the
+        # user's TCP door: the dashboard must attribute both IPs to
+        # the user.
+        code, root = self.core_call(
+            "POST", "/admin/roots", {"display_name": "Live User"})
+        self.assertEqual(code, 201, root)
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        import time as _time
+        t = _time.time()
+        code, _ = self.core_call("POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": door, "ip": "198.51.100.9", "ts": t},
+                {"door": door, "ip": "198.51.100.10", "ts": t}]})
+        self.assertEqual(code, 200)
+        opener = self.browser()
+        self.login(opener)
+        code, body = self.get(opener, "/")
+        self.assertEqual(code, 200)
+        self.assertIn("Live source IPs", body)
+        self.assertIn(ucode, body)
+        self.assertIn("198.51.100.9", body)
+
     def test_updates_page(self):
         opener = self.browser()
         self.login(opener)

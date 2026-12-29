@@ -191,7 +191,8 @@ def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "listen": "::",
                 "listen_port": listen["vless_port"],
                 "users": [
-                    {"uuid": u["vless_uuid"], "flow": "xtls-rprx-vision"}
+                    {"name": u["user_code"], "uuid": u["vless_uuid"],
+                     "flow": "xtls-rprx-vision"}
                     for u in users
                 ],
                 "tls": {
@@ -213,7 +214,11 @@ def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "tag": "hy2-in",
                 "listen": "::",
                 "listen_port": listen["hysteria2_port"],
-                "users": [{"password": u["hysteria2_password"]} for u in users],
+                "users": [
+                    {"name": u["user_code"],
+                     "password": u["hysteria2_password"]}
+                    for u in users
+                ],
                 "tls": tls_udp,
             },
             {
@@ -222,7 +227,8 @@ def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "listen": "::",
                 "listen_port": listen["tuic_port"],
                 "users": [
-                    {"uuid": u["tuic_uuid"], "password": u["tuic_password"]}
+                    {"name": u["user_code"], "uuid": u["tuic_uuid"],
+                     "password": u["tuic_password"]}
                     for u in users
                 ],
                 "congestion_control": "bbr",

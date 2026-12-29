@@ -52,6 +52,19 @@ def free_port():
     return port
 
 
+#: Since concurrency counting, a user's config points at their own
+#: edge doors, not the shared edge ports: scheme -> door field.
+DOOR_FIELDS = {
+    "vless": "door_tcp",
+    "hysteria2": "door_hy2",
+    "tuic": "door_tuic",
+}
+
+
+def door_port(user, scheme):
+    return user[DOOR_FIELDS[scheme]]
+
+
 class CoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -351,10 +364,12 @@ class CoreTest(unittest.TestCase):
             by_scheme[parts.scheme] = parts
             self.assertEqual(parts.hostname, EDGE_HOST)
 
-        # Every link points at the EDGE endpoint — and only there:
-        # the node's own listen ports appear in no link, ever.
+        # Every link points at the EDGE — at the user's own doors
+        # there — and only there: the node's own listen ports
+        # appear in no link, ever.
         for scheme, parts in by_scheme.items():
-            self.assertEqual(parts.port, EDGE_PORTS[scheme], scheme)
+            self.assertEqual(
+                parts.port, door_port(root["user"], scheme), scheme)
             self.assertNotEqual(parts.port, NODE_PORTS[scheme], scheme)
 
         vless = by_scheme["vless"]
@@ -647,8 +662,9 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(state["links"], walkin["links"])
 
         # This core has no J4M_EDGE_YELLOW_* configured, so the
-        # yellow subscription falls back to the default edge —
-        # field-by-field fallback, proven on the wire.
+        # yellow subscription falls back to the default edge HOST —
+        # the host falls back field-by-field; the ports are the
+        # walk-in's own doors, as for every user.
         code, text = self.fetch_sub(walkin["links"]["subscription"])
         self.assertEqual(code, 200)
         links = self.decode_bundle(text)
@@ -656,7 +672,8 @@ class CoreTest(unittest.TestCase):
         for link in links:
             parts = urlparse(link)
             self.assertEqual(parts.hostname, EDGE_HOST)
-            self.assertEqual(parts.port, EDGE_PORTS[parts.scheme])
+            self.assertEqual(
+                parts.port, door_port(walkin["user"], parts.scheme))
 
         # The same Telegram account cannot walk in twice.
         code, obj = self.call(
@@ -806,7 +823,7 @@ class CoreTest(unittest.TestCase):
             self.assertEqual(vless.scheme, "vless")
             self.assertEqual(unquote(vless.username), creds["vless_uuid"])
             self.assertEqual(vless.hostname, EDGE_HOST)
-            self.assertEqual(vless.port, EDGE_PORTS["vless"])
+            self.assertEqual(vless.port, root["user"]["door_tcp"])
 
             # Multi-format output follows the same engine set.
             code, text = self.fetch_sub_fmt(token, "singbox")
@@ -820,7 +837,8 @@ class CoreTest(unittest.TestCase):
                 o for o in client["outbounds"] if o["type"] == "vless"
             )
             self.assertEqual(vless_out["server"], EDGE_HOST)
-            self.assertEqual(vless_out["server_port"], EDGE_PORTS["vless"])
+            self.assertEqual(
+                vless_out["server_port"], root["user"]["door_tcp"])
             self.assertEqual(vless_out["uuid"], creds["vless_uuid"])
 
             code, text = self.fetch_sub_fmt(token, "clash")
@@ -1104,10 +1122,11 @@ class Stage65YellowEdgeTest(unittest.TestCase):
         self.assertEqual(len(links), 3)
         for link in links:
             parts = urlparse(link)
-            # Every protocol leg: the yellow edge, only the yellow edge.
+            # Every protocol leg: the yellow edge's HOST (the zone
+            # still decides the host), at the walk-in's own doors.
             self.assertEqual(parts.hostname, self.YELLOW_HOST)
             self.assertEqual(
-                parts.port, self.YELLOW_PORTS[parts.scheme]
+                parts.port, door_port(walkin["user"], parts.scheme)
             )
             self.assertNotEqual(parts.hostname, EDGE_HOST)
 
@@ -1150,7 +1169,8 @@ class Stage65YellowEdgeTest(unittest.TestCase):
         for link in base64.b64decode(text).decode().split("\n"):
             parts = urlparse(link)
             self.assertEqual(parts.hostname, EDGE_HOST)
-            self.assertEqual(parts.port, EDGE_PORTS[parts.scheme])
+            self.assertEqual(
+                parts.port, door_port(child["user"], parts.scheme))
 
     def test_bound_accounts_cannot_walk_in(self):
         pub = self.ensure_public_root()
@@ -1484,6 +1504,286 @@ class Stage7AdminTest(unittest.TestCase):
         self.assertEqual(obj["edge"]["status"], "revoked")
         code, _ = self.panel("POST", "/admin/edges/9999/revoke")
         self.assertEqual(code, 404)
+
+
+class ConcurrentCountingTest(unittest.TestCase):
+    """Concurrency counting, door model: each user owns edge ports
+    (doors); the edge reports (door, real source IP) and the core
+    attributes IPs to the door's owner. Boots its own core with the
+    ceiling at 2 IPs and zero grace so enforcement is observable
+    immediately."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+            J4M_MAX_DISTINCT_IPS="2",
+            J4M_BREACH_GRACE_SECONDS="0",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        req.add_header("Authorization", f"Bearer {TEST_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def fetch_sub(self, token):
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    def report(self, door, ips):
+        t = time.time()
+        code, obj = self.call("POST", "/edges/stats", {
+            "edge": "edge-1",
+            "connections": [
+                {"door": door, "ip": ip, "ts": t} for ip in ips],
+        })
+        self.assertEqual(code, 200, obj)
+
+    def test_user_gets_doors_and_config_points_at_them(self):
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Doored"})
+        self.assertEqual(code, 201, root)
+        user = root["user"]
+        # One door in each band: the bands sit DOOR_BLOCKS (300 by
+        # default) apart, and a user's index is the same in all
+        # three.
+        self.assertEqual(user["door_hy2"] - user["door_tcp"], 300)
+        self.assertEqual(user["door_tuic"] - user["door_tcp"], 600)
+        code, bundle64 = self.fetch_sub(root["links"]["subscription"])
+        self.assertEqual(code, 200)
+        import base64
+        bundle = base64.b64decode(bundle64).decode()
+        # Each protocol leg points at the edge host on its own door.
+        for link in bundle.splitlines():
+            parts = urlparse(link)
+            self.assertEqual(parts.hostname, EDGE_HOST)
+            self.assertEqual(parts.port, door_port(user, parts.scheme))
+
+    def test_distinct_ips_counted_per_door_owner(self):
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Counted"})
+        self.assertEqual(code, 201, root)
+        ucode = root["user"]["user_code"]
+        door = root["user"]["door_tcp"]
+        self.report(door, ["198.51.100.1", "198.51.100.2"])
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(live["users"][ucode]["distinct_ips"], 2)
+        self.assertFalse(live["users"][ucode]["over_ceiling"])
+        # The same household again is still one IP, and a second
+        # door of the same user adds its IPs to the same owner.
+        self.report(door, ["198.51.100.1"])
+        self.report(root["user"]["door_hy2"], ["198.51.100.2"])
+        code, live = self.call("GET", "/admin/live")
+        self.assertEqual(live["users"][ucode]["distinct_ips"], 2)
+        # An unknown door attributes to nobody.
+        self.report(29999, ["203.0.113.99"])
+        code, live = self.call("GET", "/admin/live")
+        self.assertNotIn("203.0.113.99",
+                         str(live["users"].values()))
+
+    def test_breach_rotates_credentials_and_keeps_account(self):
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Shared Config"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        door = root["user"]["door_tcp"]
+        sub_token = root["links"]["subscription"]
+        code, bundle_before = self.fetch_sub(sub_token)
+        self.assertEqual(code, 200)
+        ips = ["203.0.113.1", "203.0.113.2", "203.0.113.3"]
+        # Strike one: three households at once, ceiling is two.
+        self.report(door, ips)
+        code, bundle_after = self.fetch_sub(sub_token)
+        self.assertEqual(code, 200)
+        # The link lives, but the config behind it is a new one —
+        # every pasted copy of the old config just died.
+        self.assertNotEqual(bundle_before, bundle_after)
+        code, obj = self.call("GET", f"/users/{user_id}")
+        self.assertEqual(obj["user"]["status"], "active")
+        # The same reports again, inside the same window, are the
+        # same episode — not a second strike. (Escalation across
+        # episodes is proven in ConcurrentEpisodeTest.)
+        self.report(door, ips)
+        code, obj = self.call("GET", "/events")
+        strikes = sum(
+            1 for e in obj["events"]
+            if e["kind"] == "concurrent_breach"
+            and e["payload"].get("user_id") == user_id)
+        self.assertEqual(strikes, 1)
+
+
+class ConcurrentEpisodeTest(unittest.TestCase):
+    """One breach per episode: reports repeat every minute in
+    production, and the same over-ceiling window must not fire
+    strike after strike. A new strike needs the count to fall back
+    under the ceiling first (a genuinely new episode). Boots its
+    own core with a 3-second window so episodes can end."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_DB=os.path.join(cls.tmp.name, "ep.db"),
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_EDGE_VLESS_PORT=str(EDGE_PORTS["vless"]),
+            J4M_EDGE_HYSTERIA2_PORT=str(EDGE_PORTS["hysteria2"]),
+            J4M_EDGE_TUIC_PORT=str(EDGE_PORTS["tuic"]),
+            J4M_NODE_VLESS_PORT=str(NODE_PORTS["vless"]),
+            J4M_NODE_HYSTERIA2_PORT=str(NODE_PORTS["hysteria2"]),
+            J4M_NODE_TUIC_PORT=str(NODE_PORTS["tuic"]),
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+            J4M_MAX_DISTINCT_IPS="2",
+            J4M_BREACH_GRACE_SECONDS="0",
+            J4M_STATS_WINDOW_SECONDS="3",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5):
+                    return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        req.add_header("Authorization", f"Bearer {TEST_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def breaches(self, user_id):
+        code, ev = self.call("GET", "/events")
+        self.assertEqual(code, 200, ev)
+        return sum(
+            1 for e in ev["events"]
+            if e["kind"] == "concurrent_breach"
+            and e["payload"].get("user_id") == user_id)
+
+    def test_repeated_reports_fire_once_per_episode(self):
+        code, root = self.call("POST", "/admin/roots",
+                               {"display_name": "Episodic"})
+        self.assertEqual(code, 201, root)
+        user_id = root["user"]["id"]
+        door = root["user"]["door_tcp"]
+        ips = ["203.0.113.1", "203.0.113.2", "203.0.113.3"]
+
+        def report():
+            t = time.time()
+            code, obj = self.call("POST", "/edges/stats", {
+                "edge": "edge-1",
+                "connections": [
+                    {"door": door, "ip": ip, "ts": t} for ip in ips]})
+            self.assertEqual(code, 200, obj)
+
+        report()
+        report()
+        report()
+        self.assertEqual(self.breaches(user_id), 1)
+        # Let the window lapse and cross again: a second, distinct
+        # episode — and a second strike.
+        time.sleep(4)
+        report()
+        self.assertEqual(self.breaches(user_id), 2)
+        # Third episode: rotation was offered twice and the sharing
+        # went on — the account itself is revoked.
+        time.sleep(4)
+        report()
+        self.assertEqual(self.breaches(user_id), 3)
+        code, obj = self.call("GET", f"/users/{user_id}")
+        self.assertEqual(obj["user"]["status"], "revoked")
+        req = urllib.request.Request(
+            self.base + f"/sub/{root['links']['subscription']}")
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                self.fail("a revoked user's subscription must 404")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 404)
 
 
 class Stage7WatchmanTest(unittest.TestCase):

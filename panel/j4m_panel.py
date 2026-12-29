@@ -105,6 +105,9 @@ class CoreClient:
     def add_cost(self, body):
         return self.call("POST", "/admin/costs", body)
 
+    def live(self):
+        return self.call("GET", "/admin/live")
+
     def updates(self):
         return self.call("GET", "/admin/updates")
 
@@ -172,7 +175,33 @@ def login_page(error=None):
     return page("Log in", body, nav=False)
 
 
-def dashboard_page(stats):
+def live_section(live):
+    """The concurrency-counting view: distinct real source IPs per
+    user inside the counting window, straight from the core's door
+    attribution of the edge reports."""
+    rows = ""
+    for code, info in live["users"].items():
+        flag = (' <span class="revoked">OVER CEILING</span>'
+                if info["over_ceiling"] else "")
+        rows += (
+            f'<tr><td>{esc(code)}</td>'
+            f'<td>{info["distinct_ips"]}{flag}</td>'
+            f'<td>{esc(", ".join(info["ips"]))}</td></tr>'
+        )
+    if not rows:
+        rows = ('<tr><td colspan="3">no attributed connections in '
+                "the window</td></tr>")
+    return (
+        f"<h2>Live source IPs (last "
+        f'{int(live["window_seconds"] // 60)} min, ceiling '
+        f'{live["ceiling"]})</h2>'
+        "<table><tr><th>User</th><th>Distinct IPs</th>"
+        "<th>Addresses</th></tr>"
+        + rows + "</table>"
+    )
+
+
+def dashboard_page(stats, live=None):
     now_ts = time.time()
     users = stats["users"]
     costs = stats["costs"]
@@ -235,6 +264,7 @@ def dashboard_page(stats):
         edge_rows = '<tr><td colspan="4">no edges registered</td></tr>'
     body = (
         banner
+        + (live_section(live) if live else "")
         + f'<div class="cards">{cards}</div>'
         + "<h2>Tree growth (14 days)</h2><table>"
           "<tr><th>Date</th><th>Signups</th></tr>"
@@ -438,7 +468,12 @@ def make_handler(core, password):
                     return self._send_html(
                         502, page("Error", '<p class="err">The core '
                                   "refused the stats read.</p>"))
-                return self._send_html(200, dashboard_page(stats))
+                live = None
+                live_result = self._core_or_down(core.live)
+                if live_result is not None and live_result[0] == 200:
+                    live = live_result[1]
+                return self._send_html(
+                    200, dashboard_page(stats, live))
             if path == "/users":
                 result = self._core_or_down(core.users)
                 if result is None:
