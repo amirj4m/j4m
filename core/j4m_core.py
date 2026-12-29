@@ -192,10 +192,15 @@ Usage accounting (stage 9, pulled forward at the owner's order of
 many bytes each account actually consumed. The edge counts every
 byte it relays per door and per direction and adds the deltas to
 its stats reports; the core attributes door -> user exactly like
-the connection reports and accumulates the deltas into
-usage_daily under the Europe/Athens day of the report. This is
-measurement only: no quota, no throttle, no cutoff reads this
-table in v1.
+the connection reports and accumulates the deltas per (door,
+source IP) under the Europe/Athens day of the report. The ledger
+the panel reads (usage_daily) is credited only with the bytes of
+sources that clear the real-traffic floor (COUNT_MIN_BYTES in
+total, at least one byte back down — the same rule the ceiling
+reads): scanner knocks and failed handshakes stay in the raw
+accumulation and are nobody's usage. Knocking is not usage
+(the owner's ruling, 29 Dec 2026). This is measurement only:
+no quota, no throttle, no cutoff reads this table in v1.
 
     POST /edges/stats       {"edge": ..., "connections": [...],
                             "usage": [{"door": ..., "ip": ...,
@@ -207,8 +212,9 @@ table in v1.
                             it is what the concurrency ceiling reads
                             (see COUNT_MIN_BYTES — only real traffic
                             counts, never a bare connection). Rows
-                            without it ledger per door and qualify
-                            nobody.
+                            without it accumulate unattributed and
+                            qualify nobody, for the ceiling or the
+                            ledger.
     GET  /admin/users       every user dict now also carries
                             "usage_bytes": {today_up, today_down,
                             total_up, total_down} — today is the
@@ -355,7 +361,12 @@ BREACH_GRACE_SECONDS = float(
 #: the floor with
 #: its handshake and first request, and real sharing traffic runs
 #: orders of magnitude above it, so genuine sharing is counted
-#: exactly as before.
+#: exactly as before. The usage ledger reads the same floor
+#: (29 Dec 2026, the owner's ruling that knocking is not usage):
+#: a (door, source IP) pair's bytes enter usage_daily only once
+#: their Athens-day total clears the floor with at least one byte
+#: back down; until then they sit in the raw per-source
+#: accumulation (usage_door_ip_daily) and are nobody's usage.
 COUNT_MIN_BYTES = int(os.environ.get("J4M_COUNT_MIN_BYTES", "1024"))
 #: Breaches inside a week that escalate rotation into revocation.
 BREACH_STRIKES_TO_REVOKE = 3
@@ -467,6 +478,17 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     up_bytes INTEGER NOT NULL DEFAULT 0,
     down_bytes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, day)
+);
+CREATE TABLE IF NOT EXISTS usage_door_ip_daily (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    door INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    day TEXT NOT NULL,
+    up_bytes INTEGER NOT NULL DEFAULT 0,
+    down_bytes INTEGER NOT NULL DEFAULT 0,
+    credited_up INTEGER NOT NULL DEFAULT 0,
+    credited_down INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (door, ip, day)
 );
 """
 
@@ -2523,14 +2545,16 @@ class Core:
         """One edge report: connections [{door, ip, ts}] and,
         optionally, byte deltas [{door, ip, up, down, ts}] (the ip
         is present on edges new enough to attribute bytes per
-        source; older edges omit it and their bytes ledger per door
-        only, qualifying nobody). The connections are stored in
-        memory only — a core restart forgets the window and the
-        next reports (a minute apart) rebuild it; nothing there is
-        history. The byte deltas are the opposite: they land in the
-        durable usage ledger (usage_daily) in this same commit. A
-        report without the usage half (an older edge) is accepted
-        and changes no usage."""
+        source; older edges omit it and their bytes accumulate
+        unattributed, qualifying nobody). The connections are
+        stored in memory only — a core restart forgets the window
+        and the next reports (a minute apart) rebuild it; nothing
+        there is history. The byte deltas are the opposite: they
+        land in the durable per-source accumulation in this same
+        commit, and the usage ledger is credited from it under
+        the real-traffic floor (see _accumulate_usage). A report
+        without the usage half (an older edge) is accepted and
+        changes no usage."""
         with self.lock:
             t = now()
             for c in connections or []:
@@ -2549,8 +2573,10 @@ class Core:
 
     def _ingest_usage(self, usage, t):
         """Per-door byte deltas from one edge report, attributed
-        to the door's owner and accumulated into usage_daily under
-        the Athens day of each delta's own timestamp. Caller holds
+        to the door's owner and accumulated per (door, source IP)
+        under the Athens day of each delta's own timestamp; the
+        usage ledger is credited from that accumulation under the
+        real-traffic floor (see _accumulate_usage). Caller holds
         the lock and commits. Unknown doors belong to nobody and
         are dropped, exactly like unknown-door connections; a
         malformed row is skipped, never fatal — the edge's report
@@ -2581,19 +2607,75 @@ class Core:
                 # The ceiling's half of the delta: attributed to
                 # the source that actually moved the bytes, kept
                 # in the in-memory window beside the connection
-                # events. Rows without an ip (an older edge) are
-                # ledgered per door below and qualify nobody.
+                # events. Rows without an ip (an older edge)
+                # accumulate unattributed in _accumulate_usage
+                # and qualify nobody.
                 self._door_bytes.setdefault(
                     (door, str(ip)), []).append((ts, up, down))
-            self.db.execute(
-                "INSERT INTO usage_daily"
-                " (user_id, day, up_bytes, down_bytes)"
-                " VALUES (?, ?, ?, ?)"
-                " ON CONFLICT(user_id, day) DO UPDATE SET"
-                " up_bytes = up_bytes + excluded.up_bytes,"
-                " down_bytes = down_bytes + excluded.down_bytes",
-                (user_id, athens_day(ts), up, down),
-            )
+            self._accumulate_usage(
+                user_id, door, str(ip) if ip else "",
+                athens_day(ts), up, down)
+
+    def _accumulate_usage(self, user_id, door, ip, day, up, down):
+        """One byte delta into the raw per-source accumulation —
+        and from there into the usage ledger, but only for a
+        source that actually engaged the node. The raw row
+        (usage_door_ip_daily) totals every delta per (door,
+        source IP, Athens day), noise included; the ledger
+        (usage_daily) is credited only once that day total clears
+        the same real-traffic floor the ceiling reads
+        (COUNT_MIN_BYTES in total, at least one byte back down),
+        and then with the source's FULL day total — a real
+        session's first small delta counts too, it just waits
+        until the session has proven itself. Qualification reads
+        the day total, never a single 60-second report delta.
+        The credited_* columns remember what the ledger already
+        holds for the source, so each report credits only the
+        difference and no byte is ever counted twice. Rows with
+        no source IP (an older edge) accumulate under the empty
+        string and can never qualify: knocking is not usage, and
+        neither is the unattributable. Caller holds the lock and
+        commits."""
+        self.db.execute(
+            "INSERT INTO usage_door_ip_daily"
+            " (user_id, door, ip, day, up_bytes, down_bytes)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(door, ip, day) DO UPDATE SET"
+            " up_bytes = up_bytes + excluded.up_bytes,"
+            " down_bytes = down_bytes + excluded.down_bytes",
+            (user_id, door, ip, day, up, down),
+        )
+        row = self.db.execute(
+            "SELECT up_bytes, down_bytes, credited_up, credited_down"
+            " FROM usage_door_ip_daily"
+            " WHERE door = ? AND ip = ? AND day = ?",
+            (door, ip, day),
+        ).fetchone()
+        qualified_up = qualified_down = 0
+        if ip and row["down_bytes"] > 0 and (
+                row["up_bytes"] + row["down_bytes"]
+                >= COUNT_MIN_BYTES):
+            qualified_up = row["up_bytes"]
+            qualified_down = row["down_bytes"]
+        credit_up = qualified_up - row["credited_up"]
+        credit_down = qualified_down - row["credited_down"]
+        if credit_up <= 0 and credit_down <= 0:
+            return
+        self.db.execute(
+            "INSERT INTO usage_daily"
+            " (user_id, day, up_bytes, down_bytes)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(user_id, day) DO UPDATE SET"
+            " up_bytes = up_bytes + excluded.up_bytes,"
+            " down_bytes = down_bytes + excluded.down_bytes",
+            (user_id, day, max(0, credit_up), max(0, credit_down)),
+        )
+        self.db.execute(
+            "UPDATE usage_door_ip_daily"
+            " SET credited_up = ?, credited_down = ?"
+            " WHERE door = ? AND ip = ? AND day = ?",
+            (qualified_up, qualified_down, door, ip, day),
+        )
 
     def _prune_stats(self, t):
         cutoff = t - STATS_WINDOW_SECONDS
