@@ -74,6 +74,25 @@ class RealityParams:
 
 
 @dataclass(frozen=True)
+class WsParams:
+    """The second VLESS wire shape (fix 1 groundwork, 30 Dec 2026):
+    VLESS over WebSocket inside REAL TLS, on a real service domain
+    with a real certificate — the shape the owner's old family
+    system proves from Iran, there for the day REALITY is dropped
+    wholesale. Present on the model only when the operator has
+    enabled it in the core's environment (domain chosen, secret
+    path set); None — the default — means the shape does not exist
+    for this user and nothing renders it. The domain is a SERVICE
+    domain, never the owner's personal one (his standing ruling).
+    """
+
+    domain: str  # the service domain clients connect to by name
+    path: str  # the secret WebSocket path (operator state, not code)
+    port: int = 8443  # the edge-facing port clients connect to
+    fingerprint: str = "chrome"
+
+
+@dataclass(frozen=True)
 class EdgeEndpoint:
     """Where clients actually connect: the segment's edge (the cheap,
     blank, replaceable relay). This is the only address a user config
@@ -105,6 +124,10 @@ class UserAccess:
     tuic_password: str
     edge: EdgeEndpoint
     reality: RealityParams
+    # The optional WS+TLS second shape for the VLESS leg (fix 1
+    # groundwork). None unless the operator enabled it; renderers
+    # append the WS link alongside the REALITY one when it is set.
+    ws: WsParams | None = None
     protocols: tuple = field(default=ALL_PROTOCOLS)
     # The user's short public code (stage 6.6): stable per user,
     # minted once by the core, meaningless on its own. Empty only for
@@ -124,6 +147,15 @@ class UserAccess:
             self.label,
             PROTOCOL_DISPLAY_NAMES.get(protocol, protocol.upper()),
         ]
+        if self.user_code:
+            parts.append(self.user_code)
+        return NAME_SEPARATOR.join(parts)
+
+    def display_name_ws(self):
+        """The WS shape's display name: brand + "VLESS WS" + code —
+        distinguishable from the REALITY config at a glance in any
+        app's list, same naming law as every other config."""
+        parts = [self.label, "VLESS WS"]
         if self.user_code:
             parts.append(self.user_code)
         return NAME_SEPARATOR.join(parts)

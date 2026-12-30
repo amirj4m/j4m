@@ -131,6 +131,26 @@ placeholders, not live values):
                              Each defaults to its J4M_EDGE_* counterpart,
                              which preserves the stage-3 topology where
                              the node itself was the public face.
+    J4M_WS_ENABLED           "1" arms the second VLESS wire shape
+                            (fix 1 groundwork, 30 Dec 2026): VLESS
+                            over WebSocket inside real TLS on a
+                            service domain — the old family system's
+                            proven shape. Default "0": the shape
+                            does not exist. Arming it takes all of
+                            the three values below as well.
+    J4M_WS_DOMAIN            the SERVICE domain clients connect to
+                            by name (never the owner's personal
+                            domain — his standing ruling). Its DNS
+                            and its real TLS certificate are the
+                            operator's side; the certificate lives
+                            on the node, never here.
+    J4M_WS_PATH              the secret WebSocket path. Operator
+                            state (env only, never the repo), like
+                            the old system's /ws-<random> path.
+    J4M_WS_PORT              the edge-facing port clients connect
+                            to on the domain (default: 8443)
+    J4M_NODE_WS_PORT         the port the node's engine binds for
+                            the WS inbound (default: J4M_WS_PORT)
 
 Inventory routes (stage 4; the panel reads these in stage 7):
 
@@ -309,6 +329,7 @@ from renderers.model import (
     EdgeEndpoint,
     RealityParams,
     UserAccess,
+    WsParams,
 )
 from renderers.singbox_client import render_singbox_client_json
 from renderers.singbox_links import render_bundle
@@ -682,6 +703,18 @@ class Core:
                 env.get("J4M_NODE_TUIC_PORT", str(self.edge.tuic_port))
             ),
         }
+        # The WS+TLS second wire shape (fix 1 groundwork). All four
+        # values are operator state from the environment; the shape
+        # is ACTIVE only when the flag is on AND a domain and a
+        # secret path are set — anything less and it renders
+        # nothing and the node binds nothing (see _ws_active).
+        self.ws_enabled = env.get("J4M_WS_ENABLED", "0") == "1"
+        self.ws_domain = env.get("J4M_WS_DOMAIN", "")
+        self.ws_path = env.get("J4M_WS_PATH", "")
+        self.ws_port = int(env.get("J4M_WS_PORT", "8443"))
+        self.node_listen["ws_port"] = int(
+            env.get("J4M_NODE_WS_PORT", str(self.ws_port))
+        )
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         with self.lock:
@@ -1419,6 +1452,14 @@ class Core:
                 },
             }
 
+    def _ws_active(self):
+        """The WS+TLS shape exists only fully dressed: the flag on,
+        a service domain chosen and a secret path set. Anything less
+        and neither the subscriptions nor the node config mention
+        it — a half-armed shape must never render a broken link or
+        a dead inbound."""
+        return bool(self.ws_enabled and self.ws_domain and self.ws_path)
+
     def _active_engine(self):
         """The engine whose protocol set subscriptions render from:
         the first active node's engine. Draining nodes are passed
@@ -1477,6 +1518,20 @@ class Core:
                 # renders with the segment edge's shared ports.
                 edge=self._access_edge(user),
                 reality=self.reality,
+                # The WS shape rides along when armed (fix 1
+                # groundwork): engine-independent — both engines
+                # render the inbound — so it is not part of the
+                # engine protocol set, it is a second shape for
+                # the VLESS leg itself.
+                ws=(
+                    WsParams(
+                        domain=self.ws_domain,
+                        path=self.ws_path,
+                        port=self.ws_port,
+                    )
+                    if self._ws_active()
+                    else None
+                ),
                 protocols=ENGINE_PROTOCOLS[self._active_engine()],
             )
             if fmt == "singbox":
@@ -1586,6 +1641,19 @@ class Core:
                 "reality": {
                     "server_name": self.reality.server_name,
                     "short_id": self.reality.short_id,
+                },
+                # The WS+TLS shape (fix 1 groundwork): the agent
+                # renders the inbound only when this says enabled.
+                # The path is a shared secret of the deployment —
+                # it travels this internal channel like the user
+                # credentials do, and lives in the operator's env,
+                # never in the repo. The certificate itself stays
+                # on the node (the agent's own env names its files).
+                "ws": {
+                    "enabled": self._ws_active(),
+                    "port": self.node_listen["ws_port"],
+                    "server_name": self.ws_domain,
+                    "path": self.ws_path if self._ws_active() else "",
                 },
                 "users": [dict(r) for r in rows],
             }

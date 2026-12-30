@@ -25,9 +25,10 @@ from renderers.model import (
     EdgeEndpoint,
     RealityParams,
     UserAccess,
+    WsParams,
 )
 from renderers.singbox_client import render_singbox_client
-from renderers.singbox_links import render_bundle, render_links
+from renderers.singbox_links import render_bundle, render_links, vless_ws_link
 from renderers.xray_server import render_xray_server_config
 
 EDGE_HOST = "edge1.example.invalid"
@@ -40,6 +41,10 @@ TUIC_PW = "test-tuic-pw"
 TEST_PBK = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 TEST_SID = "0123456789abcdef"
 SNI = "www.example.com"
+# Fix 1 groundwork fixtures: a documentation service domain and a
+# format-shaped secret path (test values only, never live ones).
+WS_DOMAIN = "svc.example.invalid"
+WS_PATH = "/ws-0123456789abcdef0123456789abcdef"
 
 
 def make_access(**overrides):
@@ -292,6 +297,103 @@ class ClashRendererTest(unittest.TestCase):
         ):
             self.assertIn(f"- name: {json.dumps(name)}", text)
             self.assertIn(f"- {json.dumps(name)}", text)  # in the group
+
+
+class WsShapeTest(unittest.TestCase):
+    """Fix 1 groundwork: the VLESS+WS+TLS second wire shape."""
+
+    def make_ws_access(self, **overrides):
+        base = dict(
+            ws=WsParams(domain=WS_DOMAIN, path=WS_PATH, port=8443)
+        )
+        base.update(overrides)
+        return make_access(**base)
+
+    def test_no_ws_by_default(self):
+        # The shape does not exist until the operator arms it.
+        self.assertIsNone(vless_ws_link(make_access()))
+        self.assertEqual(len(render_links(make_access())), 3)
+
+    def test_ws_link_shape(self):
+        parts, q = parse(vless_ws_link(self.make_ws_access()))
+        self.assertEqual(parts.scheme, "vless")
+        self.assertEqual(unquote(parts.username), VLESS_UUID)
+        self.assertEqual(parts.hostname, WS_DOMAIN)
+        self.assertEqual(parts.port, 8443)
+        self.assertEqual(q["encryption"], "none")
+        self.assertEqual(q["security"], "tls")
+        self.assertEqual(q["type"], "ws")
+        self.assertEqual(q["host"], WS_DOMAIN)
+        self.assertEqual(q["sni"], WS_DOMAIN)
+        self.assertEqual(q["path"], WS_PATH)
+        self.assertEqual(q["fp"], "chrome")
+        # No REALITY parameters ride the TLS shape.
+        self.assertNotIn("pbk", q)
+        self.assertNotIn("flow", q)
+        self.assertEqual(
+            unquote(parts.fragment), "J4M · VLESS WS · K7X2"
+        )
+
+    def test_ws_link_rides_right_after_the_plain_vless_link(self):
+        links = render_links(self.make_ws_access())
+        self.assertEqual(len(links), 4)
+        self.assertEqual(links[1], vless_ws_link(self.make_ws_access()))
+        # …and under the one-link xray protocol set it is the
+        # second of exactly two.
+        links = render_links(
+            self.make_ws_access(protocols=("vless",))
+        )
+        self.assertEqual(len(links), 2)
+
+    def test_incomplete_ws_renders_nothing(self):
+        for ws in (
+            WsParams(domain="", path=WS_PATH),
+            WsParams(domain=WS_DOMAIN, path=""),
+        ):
+            self.assertIsNone(vless_ws_link(make_access(ws=ws)))
+
+    def test_xray_ws_inbound_only_when_asked(self):
+        users = [
+            {"user_code": "TSTC1", "vless_uuid": VLESS_UUID},
+        ]
+        listen = {"vless_port": 10443, "hysteria2_port": 10443,
+                  "tuic_port": 10843}
+        reality = {"server_name": SNI, "short_id": TEST_SID}
+        plain = render_xray_server_config(
+            users, listen, reality, "test-private-key-placeholder"
+        )
+        self.assertEqual(len(plain["inbounds"]), 1)
+        cfg = render_xray_server_config(
+            users,
+            listen,
+            reality,
+            "test-private-key-placeholder",
+            ws={
+                "port": 8443,
+                "path": WS_PATH,
+                "server_name": WS_DOMAIN,
+                "cert_file": "/test/cert.pem",
+                "key_file": "/test/key.pem",
+            },
+        )
+        self.assertEqual(len(cfg["inbounds"]), 2)
+        ws_in = cfg["inbounds"][1]
+        self.assertEqual(ws_in["port"], 8443)
+        self.assertEqual(ws_in["protocol"], "vless")
+        clients = ws_in["settings"]["clients"]
+        self.assertEqual([c["id"] for c in clients], [VLESS_UUID])
+        self.assertNotIn("flow", clients[0])
+        stream = ws_in["streamSettings"]
+        self.assertEqual(stream["network"], "ws")
+        self.assertEqual(stream["security"], "tls")
+        self.assertEqual(stream["wsSettings"]["path"], WS_PATH)
+        self.assertEqual(
+            stream["wsSettings"]["headers"]["Host"], WS_DOMAIN
+        )
+        certs = stream["tlsSettings"]["certificates"]
+        self.assertEqual(certs[0]["certificateFile"], "/test/cert.pem")
+        self.assertEqual(certs[0]["keyFile"], "/test/key.pem")
+        json.dumps(cfg)  # round-trips
 
 
 class DisplayNameConsistencyTest(unittest.TestCase):

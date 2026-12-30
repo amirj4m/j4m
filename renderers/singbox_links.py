@@ -59,6 +59,33 @@ def vless_link(access: UserAccess) -> str:
     )
 
 
+def vless_ws_link(access: UserAccess):
+    """The second VLESS shape (fix 1 groundwork): VLESS over
+    WebSocket inside real TLS on the service domain. Returns None
+    when the shape is not enabled for this user (access.ws unset or
+    incomplete) — an incomplete shape must never render a broken
+    link. The user's identity is the very same VLESS UUID: one
+    user, one identity, two wire shapes."""
+    ws = access.ws
+    if ws is None or not ws.domain or not ws.path:
+        return None
+    query = "&".join(
+        [
+            "encryption=none",
+            "security=tls",
+            f"host={quote(ws.domain, safe='')}",
+            f"sni={quote(ws.domain, safe='')}",
+            f"fp={quote(ws.fingerprint, safe='')}",
+            "type=ws",
+            f"path={quote(ws.path, safe='')}",
+        ]
+    )
+    return (
+        f"vless://{access.vless_uuid}@{_hostport(ws.domain, ws.port)}"
+        f"?{query}#{quote(access.display_name_ws(), safe='')}"
+    )
+
+
 def hysteria2_link(access: UserAccess) -> str:
     e = access.edge
     params = [f"sni={quote(e.tls_name(), safe='')}"]
@@ -98,10 +125,21 @@ _RENDERERS = {
 
 
 def render_links(access: UserAccess) -> list:
-    """One share link per enabled protocol, in canonical order."""
-    return [
-        _RENDERERS[p](access) for p in access.protocols if p in _RENDERERS
-    ]
+    """One share link per enabled protocol, in canonical order.
+    The WS shape, when enabled, rides immediately after the plain
+    VLESS link — the same pairing the old family system hands out
+    (plain config first, WS config second)."""
+    links = []
+    for p in access.protocols:
+        renderer = _RENDERERS.get(p)
+        if renderer is None:
+            continue
+        links.append(renderer(access))
+        if p == PROTOCOL_VLESS:
+            ws_link = vless_ws_link(access)
+            if ws_link is not None:
+                links.append(ws_link)
+    return links
 
 
 def render_bundle(access: UserAccess) -> str:
