@@ -39,18 +39,20 @@ def _hostport(host, port):
 def vless_link(access: UserAccess) -> str:
     r = access.reality
     e = access.edge
-    query = "&".join(
-        [
-            "encryption=none",
-            "security=reality",
-            f"sni={quote(r.server_name, safe='')}",
-            f"fp={quote(r.fingerprint, safe='')}",
-            f"pbk={quote(r.public_key, safe='')}",
-            f"sid={quote(r.short_id, safe='')}",
-            "type=tcp",
-            f"flow={quote(r.flow, safe='')}",
-        ]
-    )
+    params = [
+        "encryption=none",
+        "security=reality",
+        f"sni={quote(r.server_name, safe='')}",
+        f"fp={quote(r.fingerprint, safe='')}",
+        f"pbk={quote(r.public_key, safe='')}",
+        f"sid={quote(r.short_id, safe='')}",
+        "type=tcp",
+    ]
+    # Fix 2: no flow parameter at all unless one is configured —
+    # the proven recipe is plain VLESS+REALITY.
+    if r.flow:
+        params.append(f"flow={quote(r.flow, safe='')}")
+    query = "&".join(params)
     return (
         f"vless://{access.vless_uuid}@{_hostport(e.host, e.vless_port)}"
         f"?{query}#{quote(access.display_name(PROTOCOL_VLESS), safe='')}"

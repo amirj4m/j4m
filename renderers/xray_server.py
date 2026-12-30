@@ -41,7 +41,11 @@ def render_xray_server_config(users, listen, reality, reality_private_key):
                             # the user code, never a real address
                             # or name (same rule as sing-box).
                             "email": u["user_code"],
-                            "flow": "xtls-rprx-vision",
+                            # No "flow" key (fix 2): the proven
+                            # recipe is plain VLESS+REALITY; a
+                            # client entry without a flow accepts
+                            # flow-less clients, which is what the
+                            # rendered links now are.
                         }
                         for u in users
                     ],

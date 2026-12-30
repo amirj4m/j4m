@@ -62,7 +62,15 @@ class RealityParams:
     short_id: str
     server_name: str  # the borrowed SNI the handshake dresses up as
     fingerprint: str = "chrome"
-    flow: str = "xtls-rprx-vision"
+    # No flow (fix 2, 30 Dec 2026): the owner's old family system —
+    # the recipe that provably works from Iran — runs plain
+    # VLESS+REALITY with NO xtls-rprx-vision, while every failing
+    # new-system config carried Vision. The field stays so a flow
+    # can be reintroduced by configuration, but the default is
+    # empty and every renderer omits the parameter entirely when
+    # it is empty (client link, client JSON/YAML, both server
+    # renders): an absent flow is the recipe now.
+    flow: str = ""
 
 
 @dataclass(frozen=True)

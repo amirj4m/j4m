@@ -191,8 +191,9 @@ def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
                 "listen": "::",
                 "listen_port": listen["vless_port"],
                 "users": [
-                    {"name": u["user_code"], "uuid": u["vless_uuid"],
-                     "flow": "xtls-rprx-vision"}
+                    # No "flow" key (fix 2): plain VLESS+REALITY,
+                    # the recipe the owner's old system proves.
+                    {"name": u["user_code"], "uuid": u["vless_uuid"]}
                     for u in users
                 ],
                 "tls": {

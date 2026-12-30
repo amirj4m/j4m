@@ -92,7 +92,9 @@ class ShareLinkTest(unittest.TestCase):
         self.assertEqual(q["pbk"], TEST_PBK)
         self.assertEqual(q["sid"], TEST_SID)
         self.assertEqual(q["type"], "tcp")
-        self.assertEqual(q["flow"], "xtls-rprx-vision")
+        # Fix 2 (30 Dec 2026): no flow parameter at all — the
+        # proven recipe is plain VLESS+REALITY, no Vision.
+        self.assertNotIn("flow", q)
         self.assertEqual(unquote(parts.fragment), "J4M · VLESS · K7X2")
 
     def test_hysteria2_link(self):
@@ -189,7 +191,8 @@ class XrayServerRendererTest(unittest.TestCase):
         self.assertEqual(inbound["port"], 10443)
         clients = inbound["settings"]["clients"]
         self.assertEqual([c["id"] for c in clients], [VLESS_UUID])
-        self.assertEqual(clients[0]["flow"], "xtls-rprx-vision")
+        # Fix 2: the server must not expect a flow either.
+        self.assertNotIn("flow", clients[0])
         # The user code rides as the xray email: the per-user key
         # its stats and logs know (never a real name or address).
         self.assertEqual(clients[0]["email"], "TSTC1")
@@ -219,6 +222,7 @@ class SingboxClientRendererTest(unittest.TestCase):
         self.assertEqual(vless["server"], EDGE_HOST)
         self.assertEqual(vless["server_port"], 443)
         self.assertEqual(vless["uuid"], VLESS_UUID)
+        self.assertNotIn("flow", vless)  # fix 2: no Vision
         self.assertEqual(
             vless["tls"]["reality"]["public_key"], TEST_PBK
         )
@@ -258,6 +262,7 @@ class ClashRendererTest(unittest.TestCase):
         self.assertIn("type: vless", text)
         self.assertIn("type: hysteria2", text)
         self.assertIn("type: tuic", text)
+        self.assertNotIn("flow:", text)  # fix 2: no Vision
         self.assertIn("MATCH,J4M", text)
         # Every line is a plausible YAML line: key, list item or blank.
         for line in text.splitlines():

@@ -39,7 +39,7 @@ def _scalar(value):
 def _vless_proxy(access: UserAccess, name: str) -> list:
     r = access.reality
     e = access.edge
-    return [
+    lines = [
         f"  - name: {_scalar(name)}",
         "    type: vless",
         f"    server: {_scalar(e.host)}",
@@ -48,13 +48,18 @@ def _vless_proxy(access: UserAccess, name: str) -> list:
         "    network: tcp",
         "    tls: true",
         "    udp: true",
-        f"    flow: {_scalar(r.flow)}",
+    ]
+    # Fix 2: no flow line unless a flow is configured.
+    if r.flow:
+        lines.append(f"    flow: {_scalar(r.flow)}")
+    lines += [
         f"    servername: {_scalar(r.server_name)}",
         "    reality-opts:",
         f"      public-key: {_scalar(r.public_key)}",
         f"      short-id: {_scalar(r.short_id)}",
         f"    client-fingerprint: {_scalar(r.fingerprint)}",
     ]
+    return lines
 
 
 def _hysteria2_proxy(access: UserAccess, name: str) -> list:

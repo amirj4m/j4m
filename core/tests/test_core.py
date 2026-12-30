@@ -383,7 +383,9 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(q["pbk"], REALITY_PBK)
         self.assertEqual(q["sid"], REALITY_SID)
         self.assertEqual(q["sni"], REALITY_SNI)
-        self.assertEqual(q["flow"], "xtls-rprx-vision")
+        # Fix 2 (30 Dec 2026): no flow parameter — plain
+        # VLESS+REALITY is the recipe now.
+        self.assertNotIn("flow", q)
 
         hy2 = by_scheme["hysteria2"]
         self.assertEqual(

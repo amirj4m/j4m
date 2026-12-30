@@ -26,13 +26,12 @@ MIXED_PORT = 2080
 def _vless_outbound(access: UserAccess) -> dict:
     r = access.reality
     e = access.edge
-    return {
+    outbound = {
         "type": "vless",
         "tag": access.display_name(PROTOCOL_VLESS),
         "server": e.host,
         "server_port": e.vless_port,
         "uuid": access.vless_uuid,
-        "flow": r.flow,
         "tls": {
             "enabled": True,
             "server_name": r.server_name,
@@ -44,6 +43,10 @@ def _vless_outbound(access: UserAccess) -> dict:
             },
         },
     }
+    # Fix 2: the flow key exists only when a flow is configured.
+    if r.flow:
+        outbound["flow"] = r.flow
+    return outbound
 
 
 def _hysteria2_outbound(access: UserAccess) -> dict:
