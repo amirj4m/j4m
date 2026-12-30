@@ -121,7 +121,10 @@ placeholders, not live values):
                             node serves both zones.)
     J4M_REALITY_PUBLIC_KEY   REALITY public key of the segment
     J4M_REALITY_SHORT_ID     REALITY short id of the segment
-    J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.example.com)
+    J4M_REALITY_SERVER_NAME  borrowed SNI (default: www.apple.com —
+                            fix 3, 30 Dec 2026: the old family
+                            system's proven camouflage; example.com
+                            is a name no real browser visits)
     J4M_NODE_VLESS_PORT      port the node's engine actually listens on
     J4M_NODE_HYSTERIA2_PORT  for VLESS (stage 4: the edge listens on the
     J4M_NODE_TUIC_PORT       J4M_EDGE_* ports and forwards to these).
@@ -653,8 +656,13 @@ class Core:
         self.reality = RealityParams(
             public_key=env.get("J4M_REALITY_PUBLIC_KEY", ""),
             short_id=env.get("J4M_REALITY_SHORT_ID", ""),
+            # Fix 3 (30 Dec 2026): www.apple.com — the camouflage
+            # the old family system proves daily. One value feeds
+            # BOTH sides (client sni= and the node render's dest +
+            # serverNames arrive via /nodes/config from this same
+            # field), so the two can never drift apart.
             server_name=env.get(
-                "J4M_REALITY_SERVER_NAME", "www.example.com"
+                "J4M_REALITY_SERVER_NAME", "www.apple.com"
             ),
         )
         # Where the node's engine actually listens. Clients never see
