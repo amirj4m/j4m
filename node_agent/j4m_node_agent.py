@@ -43,6 +43,11 @@ Environment:
     J4M_REALITY_PRIVATE_KEY_FILE  file holding the REALITY private key
     J4M_TLS_CERT_FILE       TLS certificate for the Hysteria2/TUIC legs
     J4M_TLS_KEY_FILE        TLS private key for the Hysteria2/TUIC legs
+    J4M_WS_TLS_CERT_FILE    TLS certificate for the WS+TLS inbound
+                            (fix 1 groundwork; the service domain's
+                            real certificate. Default: the
+                            J4M_TLS_CERT_FILE value)
+    J4M_WS_TLS_KEY_FILE     its private key (default: J4M_TLS_KEY_FILE)
     J4M_NODE_POLL_SECONDS   config poll interval (default: 30)
 """
 
@@ -164,7 +169,32 @@ def core_request(method, path, body=None):
         return json.loads(resp.read())
 
 
-def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
+def ws_block(node_cfg, cert_file, key_file):
+    """The WS+TLS second shape (fix 1 groundwork), resolved from the
+    core's node-config: a dict for the engine renderers, or None
+    when the shape is off or incompletely described. The core is
+    the only source of the enabled flag, the listen port, the
+    service domain and the secret path; the certificate/key FILE
+    PATHS are node-local (the agent's own environment) — contents
+    never travel, exactly like the REALITY private key."""
+    ws = node_cfg.get("ws") or {}
+    if not ws.get("enabled"):
+        return None
+    if not ws.get("path") or not ws.get("server_name") or not ws.get("port"):
+        return None
+    if not cert_file or not key_file:
+        return None
+    return {
+        "port": int(ws["port"]),
+        "path": ws["path"],
+        "server_name": ws["server_name"],
+        "cert_file": cert_file,
+        "key_file": key_file,
+    }
+
+
+def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key,
+                          ws=None):
     """Core node-config + node-local secrets -> sing-box server config.
 
     The engine binds the core's "listen" ports — the node's own doors.
@@ -182,73 +212,108 @@ def render_singbox_config(node_cfg, reality_private_key, tls_cert, tls_key):
         "certificate_path": tls_cert,
         "key_path": tls_key,
     }
-    return {
-        "log": {"level": "warn", "timestamp": True},
-        "inbounds": [
+    inbounds = [
+        {
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "::",
+            "listen_port": listen["vless_port"],
+            "users": [
+                # No "flow" key (fix 2): plain VLESS+REALITY,
+                # the recipe the owner's old system proves.
+                {"name": u["user_code"], "uuid": u["vless_uuid"]}
+                for u in users
+            ],
+            "tls": {
+                "enabled": True,
+                "server_name": reality["server_name"],
+                "reality": {
+                    "enabled": True,
+                    "handshake": {
+                        "server": reality["server_name"],
+                        "server_port": 443,
+                    },
+                    "private_key": reality_private_key,
+                    "short_id": [reality["short_id"]],
+                },
+            },
+        },
+        {
+            "type": "hysteria2",
+            "tag": "hy2-in",
+            "listen": "::",
+            "listen_port": listen["hysteria2_port"],
+            "users": [
+                {"name": u["user_code"],
+                 "password": u["hysteria2_password"]}
+                for u in users
+            ],
+            "tls": tls_udp,
+        },
+        {
+            "type": "tuic",
+            "tag": "tuic-in",
+            "listen": "::",
+            "listen_port": listen["tuic_port"],
+            "users": [
+                {"name": u["user_code"], "uuid": u["tuic_uuid"],
+                 "password": u["tuic_password"]}
+                for u in users
+            ],
+            "congestion_control": "bbr",
+            "tls": tls_udp,
+        },
+    ]
+    if ws:
+        # The second VLESS shape (fix 1 groundwork): WebSocket
+        # inside real TLS on the service domain — same users, same
+        # UUIDs, a completely different wire.
+        inbounds.append(
             {
                 "type": "vless",
-                "tag": "vless-in",
+                "tag": "vless-ws-in",
                 "listen": "::",
-                "listen_port": listen["vless_port"],
+                "listen_port": ws["port"],
                 "users": [
-                    {"name": u["user_code"], "uuid": u["vless_uuid"],
-                     "flow": "xtls-rprx-vision"}
+                    {"name": u["user_code"], "uuid": u["vless_uuid"]}
                     for u in users
                 ],
                 "tls": {
                     "enabled": True,
-                    "server_name": reality["server_name"],
-                    "reality": {
-                        "enabled": True,
-                        "handshake": {
-                            "server": reality["server_name"],
-                            "server_port": 443,
-                        },
-                        "private_key": reality_private_key,
-                        "short_id": [reality["short_id"]],
-                    },
+                    "server_name": ws["server_name"],
+                    "certificate_path": ws["cert_file"],
+                    "key_path": ws["key_file"],
                 },
-            },
-            {
-                "type": "hysteria2",
-                "tag": "hy2-in",
-                "listen": "::",
-                "listen_port": listen["hysteria2_port"],
-                "users": [
-                    {"name": u["user_code"],
-                     "password": u["hysteria2_password"]}
-                    for u in users
-                ],
-                "tls": tls_udp,
-            },
-            {
-                "type": "tuic",
-                "tag": "tuic-in",
-                "listen": "::",
-                "listen_port": listen["tuic_port"],
-                "users": [
-                    {"name": u["user_code"], "uuid": u["tuic_uuid"],
-                     "password": u["tuic_password"]}
-                    for u in users
-                ],
-                "congestion_control": "bbr",
-                "tls": tls_udp,
-            },
-        ],
+                "transport": {
+                    "type": "ws",
+                    "path": ws["path"],
+                    "headers": {"Host": ws["server_name"]},
+                },
+            }
+        )
+    return {
+        "log": {"level": "warn", "timestamp": True},
+        "inbounds": inbounds,
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"final": "direct"},
     }
 
 
-def render_for_engine(engine, node_cfg, reality_private_key, tls_cert, tls_key):
+def render_for_engine(engine, node_cfg, reality_private_key, tls_cert,
+                      tls_key, ws_tls_cert="", ws_tls_key=""):
+    ws = ws_block(
+        node_cfg,
+        ws_tls_cert or tls_cert,
+        ws_tls_key or tls_key,
+    )
     if engine == ENGINE_XRAY:
         listen = node_cfg.get("listen") or node_cfg["edge"]
         return render_xray_server_config(
             node_cfg["users"], listen, node_cfg["reality"],
-            reality_private_key,
+            reality_private_key, ws=ws,
         )
     return render_singbox_config(
-        node_cfg, reality_private_key, tls_cert, tls_key
+        node_cfg, reality_private_key, tls_cert, tls_key, ws=ws
     )
 
 
@@ -406,6 +471,11 @@ def main():
     tls_key = os.environ.get("J4M_TLS_KEY_FILE", "")
     if not tls_cert or not tls_key:
         raise SystemExit("J4M_TLS_CERT_FILE and J4M_TLS_KEY_FILE are required")
+    # The WS shape's certificate (fix 1 groundwork): the service
+    # domain's real cert, its own pair when the operator provides
+    # one, else the node's general TLS pair.
+    ws_tls_cert = os.environ.get("J4M_WS_TLS_CERT_FILE", "")
+    ws_tls_key = os.environ.get("J4M_WS_TLS_KEY_FILE", "")
 
     kill_stale_engines()
     manager = EngineProcess()
@@ -452,7 +522,8 @@ def main():
                 log("core reports no active users yet; engine stays down")
             else:
                 cfg = render_for_engine(
-                    engine, node_cfg, reality_private_key, tls_cert, tls_key
+                    engine, node_cfg, reality_private_key, tls_cert,
+                    tls_key, ws_tls_cert, ws_tls_key,
                 )
                 digest = config_digest(engine, cfg)
                 if manager.name == engine and manager.digest == digest:

@@ -383,7 +383,9 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(q["pbk"], REALITY_PBK)
         self.assertEqual(q["sid"], REALITY_SID)
         self.assertEqual(q["sni"], REALITY_SNI)
-        self.assertEqual(q["flow"], "xtls-rprx-vision")
+        # Fix 2 (30 Dec 2026): no flow parameter — plain
+        # VLESS+REALITY is the recipe now.
+        self.assertNotIn("flow", q)
 
         hy2 = by_scheme["hysteria2"]
         self.assertEqual(
@@ -467,6 +469,10 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(cfg["reality"]["server_name"], REALITY_SNI)
         self.assertEqual(cfg["reality"]["short_id"], REALITY_SID)
         self.assertNotIn("private", json.dumps(cfg).lower())
+        # Fix 1 groundwork: the WS shape is OFF by default — the
+        # node config says so, and no path leaks while disarmed.
+        self.assertEqual(cfg["ws"]["enabled"], False)
+        self.assertEqual(cfg["ws"]["path"], "")
 
     def test_node_heartbeat_writes_event(self):
         code, obj = self.call(
@@ -3396,6 +3402,118 @@ class UsageAccountingTest(unittest.TestCase):
                        for u in obj["users"])
         self.assertEqual(sum_up, after["usage"]["today_up"])
         self.assertEqual(sum_down, after["usage"]["today_down"])
+
+
+class WsArmedCoreTest(unittest.TestCase):
+    """Fix 1 groundwork (30 Dec 2026): with J4M_WS_ENABLED=1 and a
+    service domain + secret path in the environment, the core arms
+    the second VLESS wire shape — subscriptions gain the WS link
+    and the node config carries the armed block. Documentation
+    values only, like every fixture in this file."""
+
+    WS_DOMAIN = "svc.example.invalid"
+    WS_PATH = "/ws-0123456789abcdef0123456789abcdef"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp.name, "test-core-ws.db")
+        cls.port = free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        env = dict(
+            os.environ,
+            J4M_CORE_TOKEN=TEST_TOKEN,
+            J4M_CORE_DB=cls.db_path,
+            J4M_CORE_PORT=str(cls.port),
+            J4M_EDGE_HOST=EDGE_HOST,
+            J4M_REALITY_PUBLIC_KEY=REALITY_PBK,
+            J4M_REALITY_SHORT_ID=REALITY_SID,
+            J4M_REALITY_SERVER_NAME=REALITY_SNI,
+            J4M_WS_ENABLED="1",
+            J4M_WS_DOMAIN=cls.WS_DOMAIN,
+            J4M_WS_PATH=cls.WS_PATH,
+            J4M_WS_PORT="8443",
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, CORE_PY],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                req = urllib.request.Request(cls.base + "/health")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    if resp.status == 200:
+                        return
+            except OSError:
+                if cls.proc.poll() is not None:
+                    out = cls.proc.stdout.read().decode()
+                    raise RuntimeError(f"core exited early:\n{out}")
+                time.sleep(0.1)
+        raise RuntimeError("core did not come up in time")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        req.add_header("Authorization", f"Bearer {TEST_TOKEN}")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_armed_ws_block_and_four_link_bundle(self):
+        code, root = self.call(
+            "POST", "/admin/roots", {"display_name": "Root WS"}
+        )
+        self.assertEqual(code, 201, root)
+        token = root["links"]["subscription"]
+
+        req = urllib.request.Request(self.base + f"/sub/{token}")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            bundle = base64.b64decode(resp.read().decode()).decode()
+        links = bundle.split("\n")
+        # sing-box is the default engine here: three protocol links
+        # plus the WS shape riding second.
+        self.assertEqual(len(links), 4)
+        ws_parts = urlparse(links[1])
+        self.assertEqual(ws_parts.scheme, "vless")
+        self.assertEqual(ws_parts.hostname, self.WS_DOMAIN)
+        self.assertEqual(ws_parts.port, 8443)
+        q = {k: v[0] for k, v in parse_qs(ws_parts.query).items()}
+        self.assertEqual(q["security"], "tls")
+        self.assertEqual(q["type"], "ws")
+        self.assertEqual(q["host"], self.WS_DOMAIN)
+        self.assertEqual(q["sni"], self.WS_DOMAIN)
+        self.assertEqual(q["path"], self.WS_PATH)
+        # The plain VLESS link stays first and stays flow-less.
+        plain_q = {
+            k: v[0]
+            for k, v in parse_qs(urlparse(links[0]).query).items()
+        }
+        self.assertEqual(plain_q["security"], "reality")
+        self.assertNotIn("flow", plain_q)
+
+        code, cfg = self.call("GET", "/nodes/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(cfg["ws"]["enabled"], True)
+        self.assertEqual(cfg["ws"]["server_name"], self.WS_DOMAIN)
+        self.assertEqual(cfg["ws"]["path"], self.WS_PATH)
+        self.assertEqual(cfg["ws"]["port"], 8443)
 
 
 if __name__ == "__main__":
